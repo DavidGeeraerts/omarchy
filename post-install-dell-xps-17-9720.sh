@@ -38,10 +38,14 @@ LOGIN_USER='maquis'
 
 MATRIX_ID="io.github.whiskeytangofussell.matrixscreens"
 MATRIX_URL="https://github.com/WhiskeyTangoFussell/omarchy-matrix-screens"
-MATRIX_SECTION="right"
+# tray is the tray drawer (bin/omarchy-bar). The manifest default is right.
+MATRIX_SECTION="tray"
 PULSE_ID="io.github.sanchokusika.pulse"
 PULSE_URL="https://github.com/SanchoKusika/omarchy-pulse"
 PULSE_SECTION="left"
+PLUGIN_MANAGER_ID="kel.plugin-manager"
+PLUGIN_MANAGER_URL="https://github.com/kelmankenberg/Omarchy-Plugin-Manager"
+PLUGIN_MANAGER_SECTION="right"
 
 GEEQIE_DESKTOP="org.geeqie.Geeqie.desktop"
 MPV_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/mpv/mpv.conf"
@@ -1296,7 +1300,7 @@ ensure_plugin() {
   if ! plugin_installed "$id"; then
     # bin/omarchy-plugin-add: without --yes a non-interactive shell refuses.
     # --enable is available, but --yes skips the bar-section prompt, so enable
-    # is a separate call that passes the manifest defaultSection.
+    # is a separate call that passes the section.
     run omarchy plugin add "$url" --yes
     if [[ $DRY_RUN -eq 0 ]]; then
       plugin_installed "$id" || die "plugin $id was not installed from $url"
@@ -1348,11 +1352,40 @@ step_matrix_screensaver() {
   changed "set screensaver true in $MATRIX_SETTINGS"
 }
 
+# ~/.config/omarchy/shell.json is the bar layout (bin/omarchy-shell-config).
+# That path does not follow XDG_CONFIG_HOME. An entry is an object with id,
+# or a bare id string (bin/omarchy-bar cmd_get).
+bar_widget_in_section() {
+  local id=$1
+  local section=$2
+  local json="$HOME/.config/omarchy/shell.json"
+  [[ -f "$json" ]] || return 1
+  jq -e --arg id "$id" --arg section "$section" '
+    any(.bar.layout[$section][]?;
+      (if type == "object" then (.id // "") else tostring end) == $id)
+  ' "$json" >/dev/null 2>&1
+}
+
+ensure_bar_section() {
+  local id=$1
+  local section=$2
+  if bar_widget_in_section "$id" "$section"; then
+    log "$id already in section $section"
+    return 0
+  fi
+  # bin/omarchy-bar move. plugin enable does not relocate a widget that is
+  # already on the bar (shell/services/PluginRegistry.qml setEnabled).
+  run omarchy bar move "$id" --section "$section"
+  changed "moved $id to section $section"
+}
+
 step_plugins() {
   step "Omarchy plugins"
   ensure_plugin "$MATRIX_ID" "$MATRIX_URL" "$MATRIX_SECTION"
+  ensure_bar_section "$MATRIX_ID" "$MATRIX_SECTION"
   step_matrix_screensaver
   ensure_plugin "$PULSE_ID" "$PULSE_URL" "$PULSE_SECTION"
+  ensure_plugin "$PLUGIN_MANAGER_ID" "$PLUGIN_MANAGER_URL" "$PLUGIN_MANAGER_SECTION"
 }
 
 step_rawmakase() {
