@@ -656,6 +656,14 @@ step_packages() {
   else
     log "flea is not on PATH. Skipping flea --default."
   fi
+  # Remote desktop. remmina is the GTK client for connecting to Windows
+  # over RDP. freerdp is FreeRDP (xfreerdp) and the optional RDP plugin
+  # Remmina needs. Both are in Arch extra. Same install path as anki:
+  # omarchy pkg add -> pacman -S --needed --noconfirm. Skip when
+  # pacman -Q already sees the package. --dry-run prints the command
+  # and does not install.
+  pkg_add remmina
+  pkg_add freerdp
   ensure_multilib
 
   # Steam: bin/omarchy-install-gaming-steam installs lib32 drivers first
