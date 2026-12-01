@@ -16,12 +16,14 @@ Package installs are skipped when the package is already installed. The lib32 GP
 
 ThinkOrSwim is used in the browser at [trade.thinkorswim.com](https://trade.thinkorswim.com). These scripts do not install a desktop client or a JDK for it.
 
-[`post-install-omarchy-generic.sh`](./post-install-omarchy-generic.sh) is the hardware-agnostic baseline. Use it for any other Omarchy system, and when you want only the shared steps. It installs every package in the table above except `nvidia-prime`, and it drops `obsidian`. It does not update firmware, disable a touchscreen, mount a data drive, or set a Steam library path, a monitor, a scale, or a hostname.
+[`post-install-omarchy-generic.sh`](./post-install-omarchy-generic.sh) is the hardware-agnostic baseline. Use it for any other Omarchy system, and when you want only the shared steps. It installs every package in the table above except `nvidia-prime`, and it drops `obsidian` and removes Claude Code and Claude desktop. It does not update firmware, disable a touchscreen, mount a data drive, or set a Steam library path, a monitor, a scale, or a hostname.
 
 ## Removed packages
 
-Omarchy installs these by default. The post-install scripts remove them after `omarchy update`. `omarchy pkg drop` removes a name only when it is installed (`sudo pacman -Rns --noconfirm`). `--dry-run` prints that command and does not remove the package. `omarchy update` may not install them again; the drop still runs on every post-install.
+Omarchy installs these by default. The post-install scripts remove them after `omarchy update`. For a pacman package, `omarchy pkg drop` removes the name only when it is installed (`sudo pacman -Rns --noconfirm`). Claude Code is a mise tool; its row is the user config and `mise uninstall` path. `--dry-run` prints the commands and does not remove anything. `omarchy update` may not install them again; the removal still runs on every post-install.
 
 | Software / package | What it is | How the post-install scripts remove it | Script(s) |
 | --- | --- | --- | --- |
 | `obsidian` | Notes app from Arch extra | `omarchy pkg drop obsidian` when `pacman -Q obsidian` succeeds | [generic](./post-install-omarchy-generic.sh), [XPS 17 9720](./post-install-dell-xps-17-9720.sh), [Latitude 5540](./post-install-dell-latitude-5540.sh), [XPS postflight](./postflight-Dell-XPS-17-9720.sh) |
+| `claude` | Claude Code CLI. Omarchy 4.5 provides it as a mise tool. | `disable_tools = ["claude"]` in `~/.config/mise/config.toml`, then `mise uninstall --all claude` when `mise ls claude` shows an install, `mise reshim`, and removal of `~/.claude`, `~/.claude.json`, and `~/.cache/claude-cli-nodejs` | [generic](./post-install-omarchy-generic.sh), [XPS 17 9720](./post-install-dell-xps-17-9720.sh), [Latitude 5540](./post-install-dell-latitude-5540.sh) |
+| `claude-desktop` | Claude desktop app | `omarchy pkg drop claude-desktop` when `pacman -Q claude-desktop` succeeds, then removal of `~/.config/Claude` and `~/.cache/Claude` | [generic](./post-install-omarchy-generic.sh), [XPS 17 9720](./post-install-dell-xps-17-9720.sh), [Latitude 5540](./post-install-dell-latitude-5540.sh) |

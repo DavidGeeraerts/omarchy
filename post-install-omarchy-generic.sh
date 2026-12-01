@@ -143,6 +143,553 @@ pkg_drop() {
   done
 }
 
+# Claude Code on Omarchy 4.5 is not a pacman package. It is a lazy,
+# auto-updating mise tool declared in /etc/mise/conf.d/omarchy-tools.toml,
+# which the omarchy-settings package owns. This step does not edit that file.
+# disable_tools in the user mise config stops mise from installing it again.
+# A leftover claude wrapper from /etc/mise/conf.d/omarchy-agent-accounts.toml
+# stays on PATH. Invoking it only errors harmlessly.
+ensure_mise_claude_disabled() {
+  local file=$1
+  local tmp rc
+  if [[ ! -f $file ]]; then
+    if [[ $DRY_RUN -eq 1 ]]; then
+      log "would create $file with [settings] disable_tools = [\"claude\"]"
+      changed "disable claude in $file"
+      return 0
+    fi
+    mkdir -p -- "$(dirname -- "$file")"
+    printf '%s\n' '[settings]' 'disable_tools = ["claude"]' >"$file"
+    changed "disabled claude in $file"
+    return 0
+  fi
+  command -v python3 >/dev/null 2>&1 || die "python3 is required to edit $file"
+  tmp=$(mktemp)
+  rc=0
+  python3 - "$file" >"$tmp" <<'PY' || rc=$?
+import sys
+
+TOOL = "claude"
+
+
+def die(msg):
+    print(f"error: {msg}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def parse_quoted(text, i):
+    quote = text[i]
+    i += 1
+    chars = []
+    if quote == "'":
+        while i < len(text):
+            if text[i] == "'":
+                return "".join(chars), i + 1
+            chars.append(text[i])
+            i += 1
+        die("unterminated string while reading disable_tools")
+    while i < len(text):
+        c = text[i]
+        if c == "\\":
+            if i + 1 >= len(text):
+                die("truncated escape while reading disable_tools")
+            nxt = text[i + 1]
+            mapping = {"n": "\n", "t": "\t", "\\": "\\", '"': '"', "r": "\r"}
+            chars.append(mapping.get(nxt, nxt))
+            i += 2
+            continue
+        if c == '"':
+            return "".join(chars), i + 1
+        chars.append(c)
+        i += 1
+    die("unterminated string while reading disable_tools")
+
+
+def line_end(text, index):
+    nxt = text.find("\n", index)
+    return len(text) if nxt < 0 else nxt
+
+
+def table_name(line):
+    stripped = line.strip()
+    if not stripped.startswith("[") or stripped.startswith("[["):
+        return None
+    out = []
+    in_str = None
+    for c in stripped:
+        if in_str:
+            out.append(c)
+            if c == in_str:
+                in_str = None
+            continue
+        if c in "\"'":
+            in_str = c
+            out.append(c)
+            continue
+        if c == "#":
+            break
+        out.append(c)
+    body = "".join(out).strip()
+    if not (body.startswith("[") and body.endswith("]")):
+        return None
+    return body[1:-1].strip()
+
+
+def find_sections(text):
+    """Return (root_end, sections).
+
+    Each section is (name, header_end, body_start, body_end). header_end is the
+    index of the header line's newline, or len(text) when the header is the
+    last line and has no newline. body_start is the first index after that
+    header line. body_end is the start of the next header, or len(text).
+    """
+    sections = []
+    root_end = len(text)
+    current = None
+    i = 0
+    n = len(text)
+    while i < n:
+        le = line_end(text, i)
+        name = table_name(text[i:le])
+        if name is not None:
+            if current is None and not sections:
+                root_end = i
+            if current is not None:
+                sections.append((current[0], current[1], current[2], i))
+            body_start = le + 1 if le < n and text[le] == "\n" else le
+            current = (name, le, body_start)
+            i = body_start
+            continue
+        i = le + 1 if le < n else n
+    if current is not None:
+        sections.append((current[0], current[1], current[2], n))
+    elif not sections:
+        root_end = n
+    return root_end, sections
+
+
+def skip_gap(text, i, limit):
+    while i < limit:
+        if text[i] in " \t\r\n":
+            i += 1
+            continue
+        if text[i] == "#":
+            i = line_end(text, i)
+            if i < limit and text[i] == "\n":
+                i += 1
+            continue
+        break
+    return i
+
+
+def statement_span(text, i, limit):
+    """Return (start, end) of one assignment starting at i, end exclusive of the trailing newline."""
+    start = i
+    depth = 0
+    in_str = None
+    while i < limit:
+        c = text[i]
+        if in_str:
+            if in_str == '"' and c == "\\":
+                i += 2
+                continue
+            if c == in_str:
+                in_str = None
+            i += 1
+            continue
+        if c in "\"'":
+            in_str = c
+            i += 1
+            continue
+        if c == "#":
+            while i < limit and text[i] != "\n":
+                i += 1
+            continue
+        if c == "[":
+            depth += 1
+        elif c == "]":
+            depth -= 1
+        elif c == "\n" and depth <= 0:
+            return start, i
+        i += 1
+    return start, i
+
+
+def split_key_value(statement):
+    in_str = None
+    for i, c in enumerate(statement):
+        if in_str:
+            if in_str == '"' and c == "\\":
+                continue
+            if c == in_str:
+                in_str = None
+            continue
+        if c in "\"'":
+            in_str = c
+            continue
+        if c == "#":
+            break
+        if c == "=":
+            return statement[:i].strip(), statement[i + 1 :]
+    return None, None
+
+
+def normalize_key(key):
+    if len(key) >= 2 and key[0] == key[-1] and key[0] in "\"'":
+        return key[1:-1]
+    return key
+
+
+def assignments(text, start, end):
+    found = []
+    i = start
+    while i < end:
+        i = skip_gap(text, i, end)
+        if i >= end:
+            break
+        stmt_start, stmt_end = statement_span(text, i, end)
+        statement = text[stmt_start:stmt_end]
+        key, value = split_key_value(statement)
+        if key is not None:
+            found.append((stmt_start, stmt_end, normalize_key(key), value))
+        i = stmt_end + 1 if stmt_end < len(text) and text[stmt_end : stmt_end + 1] == "\n" else stmt_end
+        if i <= stmt_start:
+            i = stmt_end + 1
+    return found
+
+
+def array_bounds(text, value_abs, value):
+    open_rel = None
+    in_str = None
+    for i, c in enumerate(value):
+        if in_str:
+            if in_str == '"' and c == "\\":
+                continue
+            if c == in_str:
+                in_str = None
+            continue
+        if c in "\"'":
+            in_str = c
+            continue
+        if c == "#":
+            die("disable_tools is not a list of strings")
+        if c == "[":
+            open_rel = i
+            break
+        if not c.isspace():
+            die("disable_tools is not a list of strings")
+    if open_rel is None:
+        die("disable_tools is not a list of strings")
+    open_abs = value_abs + open_rel
+    close_abs = find_close(text, open_abs)
+    # Nothing but a comment may follow the array on this assignment.
+    after = text[close_abs + 1 :]
+    # Only inspect until the statement ends. The caller passes value that may
+    # include the rest of the statement, so `after` relative to the value is enough.
+    rest = value[open_rel + (close_abs - open_abs) + 1 :]
+    in_str = None
+    for c in rest:
+        if in_str:
+            if in_str == '"' and c == "\\":
+                continue
+            if c == in_str:
+                in_str = None
+            continue
+        if c in "\"'":
+            in_str = c
+            continue
+        if c == "#":
+            break
+        if not c.isspace():
+            die("disable_tools is not a list of strings")
+    return open_abs, close_abs
+
+
+def find_close(text, open_abs):
+    i = open_abs + 1
+    depth = 1
+    in_str = None
+    while i < len(text):
+        c = text[i]
+        if in_str:
+            if in_str == '"' and c == "\\":
+                i += 2
+                continue
+            if c == in_str:
+                in_str = None
+            i += 1
+            continue
+        if c in "\"'":
+            in_str = c
+            i += 1
+            continue
+        if c == "#":
+            while i < len(text) and text[i] != "\n":
+                i += 1
+            continue
+        if c == "[":
+            depth += 1
+        elif c == "]":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    die("disable_tools array is missing a closing bracket")
+
+
+def array_strings(text, open_abs, close_abs):
+    vals = []
+    i = open_abs + 1
+    while i < close_abs:
+        i = skip_gap(text, i, close_abs)
+        if i >= close_abs:
+            break
+        if text[i] in "\"'":
+            val, i = parse_quoted(text, i)
+            vals.append(val)
+            i = skip_gap(text, i, close_abs)
+            if i < close_abs and text[i] == ",":
+                i += 1
+                continue
+            if i < close_abs:
+                die("disable_tools is not a list of strings")
+            break
+        if text[i] == ",":
+            i += 1
+            continue
+        die("disable_tools is not a list of strings")
+    return vals
+
+
+def indent_of_last_item(text, open_abs, close_abs):
+    inner = text[open_abs + 1 : close_abs]
+    lines = inner.split("\n")
+    for line in reversed(lines):
+        if line.strip():
+            stripped = line.lstrip(" \t")
+            return line[: len(line) - len(stripped)] or "  "
+    return "  "
+
+
+def edits_for_array(text, open_abs, close_abs):
+    vals = array_strings(text, open_abs, close_abs)
+    if TOOL in vals:
+        return []
+    inner = text[open_abs + 1 : close_abs]
+    if inner.strip() == "":
+        return [(open_abs, close_abs + 1, '["claude"]')]
+    if "\n" in inner:
+        close_line = text.rfind("\n", 0, close_abs) + 1
+        # A closing bracket that shares its line with an element is still an append.
+        if text[close_line:close_abs].strip():
+            if inner.rstrip().endswith(","):
+                return [(close_abs, close_abs, ' "claude"')]
+            return [(close_abs, close_abs, ', "claude"')]
+        edits = []
+        if not inner.rstrip().endswith(","):
+            comma_at = open_abs + 1 + len(inner.rstrip())
+            edits.append((comma_at, comma_at, ","))
+        indent = indent_of_last_item(text, open_abs, close_abs)
+        edits.append((close_line, close_line, f'{indent}"claude",\n'))
+        return edits
+    if inner.rstrip().endswith(","):
+        return [(close_abs, close_abs, ' "claude"')]
+    return [(close_abs, close_abs, ', "claude"')]
+
+
+def apply_edits(text, edits):
+    # edits are (start, end, replacement), end exclusive. Apply from the right.
+    for start, end, repl in sorted(edits, key=lambda item: item[0], reverse=True):
+        text = text[:start] + repl + text[end:]
+    return text
+
+
+def ensure_claude_disabled(text):
+    root_end, sections = find_sections(text)
+    targets = []
+    settings_sections = []
+    for name, header_end, body_start, body_end in sections:
+        if name == "settings":
+            settings_sections.append((header_end, body_start))
+            for stmt_start, _stmt_end, key, value in assignments(text, body_start, body_end):
+                if key == "disable_tools":
+                    eq = split_eq_index(text[stmt_start:_stmt_end])
+                    value_abs = stmt_start + eq + 1
+                    open_abs, close_abs = array_bounds(text, value_abs, text[value_abs:_stmt_end])
+                    targets.append((open_abs, close_abs))
+                elif key == "settings":
+                    die(f"{key} under [settings] is not a disable_tools list this script can edit")
+    for stmt_start, stmt_end, key, value in assignments(text, 0, root_end):
+        if key == "settings.disable_tools":
+            eq = split_eq_index(text[stmt_start:stmt_end])
+            value_abs = stmt_start + eq + 1
+            open_abs, close_abs = array_bounds(text, value_abs, text[value_abs:stmt_end])
+            targets.append((open_abs, close_abs))
+        elif key == "settings":
+            die(
+                "settings is an inline table. Add disable_tools = [\"claude\"] under a [settings] table instead"
+            )
+    if targets:
+        edits = []
+        for open_abs, close_abs in targets:
+            edits.extend(edits_for_array(text, open_abs, close_abs))
+        if not edits:
+            return "unchanged", text
+        return "updated", apply_edits(text, edits)
+    if settings_sections:
+        _header_end, body_start = settings_sections[0]
+        if body_start > 0 and text[body_start - 1] != "\n":
+            addition = '\ndisable_tools = ["claude"]\n'
+        else:
+            addition = 'disable_tools = ["claude"]\n'
+        return "updated", text[:body_start] + addition + text[body_start:]
+    addition = '[settings]\ndisable_tools = ["claude"]\n'
+    if text == "":
+        return "updated", addition
+    prefix = text
+    if not prefix.endswith("\n"):
+        prefix += "\n"
+    if not prefix.endswith("\n\n"):
+        prefix += "\n"
+    return "updated", prefix + addition
+
+
+def split_eq_index(statement):
+    in_str = None
+    for i, c in enumerate(statement):
+        if in_str:
+            if in_str == '"' and c == "\\":
+                continue
+            if c == in_str:
+                in_str = None
+            continue
+        if c in "\"'":
+            in_str = c
+            continue
+        if c == "#":
+            break
+        if c == "=":
+            return i
+    die("disable_tools assignment has no '='")
+
+if len(sys.argv) != 2:
+    die("internal error: config path missing")
+config_path = sys.argv[1]
+with open(config_path, "r", encoding="utf-8") as fh:
+    original = fh.read()
+status, updated = ensure_claude_disabled(original)
+if status == "updated":
+    sys.stdout.write(updated)
+    raise SystemExit(10)
+raise SystemExit(0)
+PY
+  if [[ $rc -eq 0 ]]; then
+    rm -f -- "$tmp"
+    log "disable_tools already includes claude in $file"
+    return 0
+  fi
+  if [[ $rc -ne 10 ]]; then
+    rm -f -- "$tmp"
+    die "could not edit $file"
+  fi
+  if [[ ! -s $tmp ]]; then
+    rm -f -- "$tmp"
+    die "refusing to replace $file with an empty config"
+  fi
+  if [[ $DRY_RUN -eq 1 ]]; then
+    rm -f -- "$tmp"
+    log "would back up $file"
+    log "would add claude to disable_tools in $file"
+    changed "disable claude in $file"
+    return 0
+  fi
+  backup_file "$file"
+  chmod --reference="$file" "$tmp"
+  mv -f -- "$tmp" "$file"
+  changed "disabled claude in $file"
+}
+
+# command ls, not ls, so an alias cannot change the check. -d names the path
+# itself, including a symlink whose target is already gone, and does not list
+# the inside of a directory.
+remove_claude_path() {
+  local path=$1
+  case $path in
+    "$HOME"/*) ;;
+    *) die "refusing to remove $path" ;;
+  esac
+  if command ls -d -- "$path" >/dev/null 2>&1; then
+    run rm -rf -- "$path"
+    changed "removed $path"
+    return 0
+  fi
+  log "already absent: $path"
+}
+
+step_remove_claude() {
+  local mise_config err listing rc path
+  local -a claude_paths=()
+  local -a desktop_paths=()
+
+  step "Remove Claude Code"
+  mise_config="${XDG_CONFIG_HOME:-$HOME/.config}/mise/config.toml"
+  ensure_mise_claude_disabled "$mise_config"
+
+  if ! command -v mise >/dev/null 2>&1; then
+    log "mise is not on PATH. Skipping mise ls, uninstall, and reshim."
+  else
+    err=$(mktemp)
+    set +e
+    listing=$(mise ls claude 2>"$err")
+    rc=$?
+    set -e
+    if [[ $rc -ne 0 ]]; then
+      log "mise ls claude exited $rc: $(tr '\n' ' ' <"$err")"
+      rm -f -- "$err"
+      if [[ -n ${listing//[[:space:]]/} ]]; then
+        die "mise ls claude failed"
+      fi
+      log "Skipping mise uninstall."
+    else
+      rm -f -- "$err"
+      if [[ -z ${listing//[[:space:]]/} ]]; then
+        log "mise ls claude shows nothing. Skipping mise uninstall."
+      else
+        log "stopping claude, then mise uninstall --all claude, then mise reshim"
+        if [[ $DRY_RUN -eq 0 ]] && ! command -v pkill >/dev/null 2>&1; then
+          die "pkill is required to stop claude before mise uninstall"
+        fi
+        # pkill exits 1 when claude is not running. That is not a failure.
+        run pkill -x claude || true
+        run mise uninstall --all claude
+        run mise reshim
+        changed "uninstalled the mise claude tool"
+      fi
+    fi
+  fi
+
+  claude_paths=(
+    "$HOME/.claude"
+    "$HOME/.claude.json"
+    "${XDG_CACHE_HOME:-$HOME/.cache}/claude-cli-nodejs"
+  )
+  for path in "${claude_paths[@]}"; do
+    remove_claude_path "$path"
+  done
+
+  # claude-desktop is the desktop app. pkg_drop removes it only when
+  # pacman -Q sees it. --dry-run prints the command and does not remove it.
+  pkg_drop claude-desktop
+
+  desktop_paths=(
+    "${XDG_CONFIG_HOME:-$HOME/.config}/Claude"
+    "${XDG_CACHE_HOME:-$HOME/.cache}/Claude"
+  )
+  for path in "${desktop_paths[@]}"; do
+    remove_claude_path "$path"
+  done
+}
+
 ensure_line() {
   local file=$1
   local line=$2
@@ -1157,6 +1704,7 @@ main() {
   step_update
   step_agents_nostarters
   step_packages
+  step_remove_claude
   step_mpv
   step_default_apps
   step_plugins
