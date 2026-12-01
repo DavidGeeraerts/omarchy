@@ -35,9 +35,9 @@ Those three files are in [`cidata/`](cidata/). They use only keys the Quattro co
 | Keyboard | `us`, input method `none` | English (US) row in the shared setup form |
 | Kernel | `linux-omarchy` | `detect_kernel` on x86_64 that is not a T2 Mac |
 | Boot | Limine, ESP at `/boot`, `limine_x64.efi` | Quattro full-disk encrypted path |
-| Disk | `/dev/nvme0n1`, Btrfs subvolumes on LUKS, `wipe: true` | OS disk only. The Data drive is `/dev/nvme1n1` and is not in this file |
+| Disk | Btrfs subvolumes on LUKS, `wipe: true`, device filled in by the renderer | The template names no device. One internal disk is selected. Two or more need `TARGET_DISK`. The XPS Data drive stays out of this file |
 
-`encryption_password` is the plaintext LUKS passphrase. The account and root passwords are the SHA-512 crypt (`openssl passwd -6`) of that same string. Both plaintext copies are the temporary default `2ChangeMe!`: the top-level field in [`cidata/user_credentials.json`](cidata/user_credentials.json), and `disk_config.disk_encryption.encryption_password` in [`cidata/user_configuration.json`](cidata/user_configuration.json). `root_enc_password` and the `maquis` user's `enc_password` are the SHA-512 hash of that same password. The loader copies these JSON files verbatim. Nothing in them is expanded at install time.
+`encryption_password` is the plaintext LUKS passphrase. The account and root passwords are the SHA-512 crypt (`openssl passwd -6`) of that same string. Both plaintext copies are the temporary default `2ChangeMe!`: the top-level field in [`cidata/user_credentials.json`](cidata/user_credentials.json), and `disk_config.disk_encryption.encryption_password` in [`cidata/user_configuration.json`](cidata/user_configuration.json). `root_enc_password` and the `maquis` user's `enc_password` are the SHA-512 hash of that same password. The loader copies these JSON files verbatim. Nothing in them is expanded at install time. [`cidata/render-user-configuration.sh`](cidata/render-user-configuration.sh) fills in the disk path, the logical sector size, and the partition byte sizes before the cidata drive is built. It leaves the encryption password and the partition `obj_id` values as they are.
 
 **This repository is public, so `2ChangeMe!` is a known default, not a secret.** Anyone who can read the repo can unlock a machine that still uses it. The first boot stops at the disk passphrase. Type `2ChangeMe!`, then log in as `maquis` with the same password, and run `./post-install.sh` immediately, before the laptop leaves home or a trusted network.
 
@@ -45,35 +45,47 @@ Those three files are in [`cidata/`](cidata/). They use only keys the Quattro co
 
 Archinstall applies the top-level `encryption_password` from the credentials file (the credentials JSON is merged on top of the configuration). Omarchy's deferred-provisioning helper prefers the nested `disk_encryption.encryption_password`. This config does not defer provisioning. Both copies are `2ChangeMe!` so neither path installs a different public placeholder.
 
-The root partition size is `0` on purpose. The configurator computes it from the target disk, and a guessed size plus `"wipe": true` would erase the wrong layout. On a machine that can see the disk:
+The checked-in [`cidata/user_configuration.json`](cidata/user_configuration.json) is the layout template. `disk_config.device_modifications[0].device` is `null`, and the root partition's `size.value` is `0`. [`cidata/render-user-configuration.sh`](cidata/render-user-configuration.sh) fills those in on a machine that can see the target disk. Copying the template onto a cidata drive without that step does not name a disk.
+
+The loader never asks which disk to use. When the cidata drive is present, `.automated_script.sh` runs `omarchy-cidata-load`, exports `OMARCHY_UI_INTERACTIVE=no`, and skips `./configurator`. Archinstall then applies `device_modifications` as written. An empty device is skipped (`DiskLayoutConfiguration.parse_arg` continues when `get_device` misses). The LUKS block names partition `obj_id` `8c2c2b92-1070-455d-b76a-56263bab24aa`. That id resolves only when the same id is on a partition in `device_modifications`. Dropping `device_modifications` so the wizard can prompt does not work on this path: the wizard is already skipped, and LUKS setup requires the referenced partition.
+
+Archinstall's device table is keyed by the kernel path (`/dev/sda`, `/dev/vda`, `/dev/nvme0n1`, `/dev/mmcblk0`). A `/dev/disk/by-id/...` symlink is absent from that table, the modification is dropped, and the install can fill the live ISO's own root ([omacom/omarchy-iso#262](https://github.com/omacom/omarchy-iso/issues/262)). `TARGET_DISK` may be a by-id link. The helper resolves it with `readlink -f` and writes the kernel path `lsblk` reports.
+
+Partition bytes follow the Quattro configurator (`configs/airootfs/root/configurator`): a 1 MiB gap for the GPT header, a 2 GiB FAT32 ESP mounted at `/boot`, then the btrfs root. The disk size is floored to a whole MiB, and 1 MiB is left at the end for the backup GPT header. The root `size.value` is that remainder. Archinstall checks that each start and length is 1 MiB aligned and that the last partition does not pass `total_size` minus 1 MiB. A root size of `0` is a zero-length partition: parted cannot add it, and archinstall does not read it as the remainder of the disk. `sector_size` is the disk's logical sector size (`lsblk` `LOG-SEC`: 512 on 512e disks, 4096 on 4K-native). Parted converts the byte lengths with that logical size. The helper leaves both `obj_id` values in place, so `disk_encryption.partitions` still names the btrfs partition, and it leaves `encryption_password` as it is.
+
+Eligible disks are whole disks that are not removable, not USB, not read-only, not ram, zram, loop, or floppy, and not the live ISO at `/run/archiso/bootmnt`. One eligible disk is the target. The helper prints it, including that the rendered file wipes that disk. More than one eligible disk is a stop: the helper lists path, size, transport, and model, and it does not pick the largest. On a terminal, type one of the listed paths. With no terminal, set `TARGET_DISK` and re-run. A USB or removable disk is used only when `TARGET_DISK` names it, and the helper says so. The live install medium is refused even when named.
+
+Boot the Omarchy ISO without a cidata drive (or use any Linux that can see the disk), then:
 
 ```bash
-disk=/dev/nvme0n1
-disk_size=$(lsblk -bdno SIZE "$disk")
-mib=$((1024 * 1024))
-gib=$((mib * 1024))
-disk_size_in_mib=$((disk_size / mib * mib))
-boot_partition_start=$mib
-boot_partition_size=$((2 * gib))
-main_partition_start=$((boot_partition_size + boot_partition_start))
-main_partition_size=$((disk_size_in_mib - main_partition_start - mib))
+./cidata/render-user-configuration.sh -o "$HOME/cidata-build/user_configuration.json"
 ```
 
-Write `main_partition_size` into the root partition's `size.value` (the object whose `obj_id` is `8c2c2b92-1070-455d-b76a-56263bab24aa`). Leave the 1 MiB start and 2 GiB ESP as they are. Those match the configurator.
+On a machine with more than one internal disk:
 
-The password in the JSON is already the temporary default. Build the drive after that size is written:
+```bash
+TARGET_DISK=/dev/disk/by-id/nvme-eui.0011223344556677 \
+  ./cidata/render-user-configuration.sh -o "$HOME/cidata-build/user_configuration.json"
+```
+
+`./cidata/render-user-configuration-test.sh` checks the selection rules and the rendered JSON.
+
+The password in the JSON is already the temporary default. Build the cidata drive from the rendered file. Credentials and the encrypt flag stay the copies in `cidata/`:
 
 ```bash
 mkdir -p cidata-iso
-cp cidata/user_configuration.json cidata/user_credentials.json cidata/user_encrypt_installation.txt cidata-iso/
+cp "$HOME/cidata-build/user_configuration.json" \
+  cidata/user_credentials.json \
+  cidata/user_encrypt_installation.txt \
+  cidata-iso/
 genisoimage -output cidata.iso -volid cidata -joliet -rock cidata-iso/
 ```
 
-Attach that ISO next to the Omarchy ISO. With no cidata drive, the wizard runs as usual.
+Attach that ISO next to the Omarchy ISO and reboot. With no cidata drive, the wizard runs as usual.
 
-**This full-disk file wipes `/dev/nvme0n1`.** That is the OS disk. Quattro's interactive installer can instead use free space and leave other partitions alone, but that path partitions in the configurator and then writes `pre_mounted_config`. The cidata loader skips the configurator, so a free-space install cannot be reproduced by these JSON files.
+The rendered file wipes the disk it names. Quattro's interactive installer can instead use free space and leave other partitions alone, but that path partitions in the configurator and then writes `pre_mounted_config`. The cidata loader skips the configurator, so a free-space install cannot be reproduced by these JSON files.
 
-The secondary drive is `/dev/nvme1n1`. It is not in `disk_config`, and the install must not be pointed at it. `post-install.sh` is what mounts it. The layout left on that drive is:
+On the XPS 17 9720 the OS disk and the Data drive are both internal NVMe devices, so the helper stops until `TARGET_DISK` names the OS disk. The Data drive is `/dev/nvme1n1`. It is not in `disk_config`. `post-install.sh` is what mounts it. The layout left on that drive is:
 
 | Partition | Size | Role |
 | --- | --- | --- |
@@ -212,7 +224,8 @@ Printable 3×5 index cards and an Anki deck for every binding, including the two
 - [learn.omacom.io/2/the-omarchy-manual](https://learn.omacom.io/2/the-omarchy-manual) is the legacy Omarchy 3 manual. It points Quattro readers at omarchy.org and does not document cidata.
 - [omacom/omarchy](https://github.com/omacom/omarchy) branch `quattro`: `bin/omarchy-update`, `bin/omarchy-pkg-add`, `bin/omarchy-install-gaming-steam`, `bin/omarchy-install-gaming-gpu-lib32`, `bin/omarchy-plugin-add`, `bin/omarchy-plugin-enable`, `bin/omarchy-bar`, `shell/plugins/agents` (`Panel.qml`, `manifest.json`), `config/hypr/bindings.lua`, `default/hypr/helpers.lua`, `default/hypr/bindings/applications.lua`, `default/hypr/nvidia.lua`, `default/pacman/pacman-stable.conf`, `install/provisioning/setup-form.sh`
 - Linux `dell-wmi-sysman` firmware attributes: `/sys/class/firmware-attributes/dell-wmi-sysman/attributes/Touchscreen` (`current_value`, `possible_values`), `authentication/Admin/is_enabled`, and `pending_reboot`
-- [omacom/omarchy-iso](https://github.com/omacom/omarchy-iso) branch `quattro`: `configs/airootfs/usr/local/bin/omarchy-cidata-load`, `configs/airootfs/root/configurator`
+- [omacom/omarchy-iso](https://github.com/omacom/omarchy-iso) branch `quattro`: `configs/airootfs/usr/local/bin/omarchy-cidata-load`, `configs/airootfs/root/.automated_script.sh`, `configs/airootfs/root/configurator` (1 MiB GPT start, 2 GiB ESP, root is the remainder after a 1 MiB backup GPT reserve)
+- archinstall `DiskLayoutConfiguration.parse_arg` and `device_handler.get_device` (kernel-path lookup), `DeviceHandler._setup_partition` (byte lengths converted with the device logical sector size), `DiskEncryption.parse_arg` (partition `obj_id` match). [omacom/omarchy-iso#262](https://github.com/omacom/omarchy-iso/issues/262): a `/dev/disk/by-id` device path is skipped
 - [WhiskeyTangoFussell/omarchy-matrix-screens](https://github.com/WhiskeyTangoFussell/omarchy-matrix-screens). The bar icon id is `io.github.whiskeytangofussell.matrixscreens`. `omarchy bar move` puts it in the tray.
 - [SanchoKusika/omarchy-pulse](https://github.com/SanchoKusika/omarchy-pulse)
 - [kelmankenberg/Omarchy-Plugin-Manager](https://github.com/kelmankenberg/Omarchy-Plugin-Manager): bar widget `kel.plugin-manager`. `omarchy plugin add` of that repository, then `omarchy plugin enable kel.plugin-manager --section right`.
