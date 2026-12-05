@@ -91,6 +91,12 @@ the ${LOGIN_USER} login password or a LUKS passphrase. When it is, the step runs
 passwd and cryptsetup luksChangeKey. It also locks root. --dry-run prints
 that plan and does not change credentials.
 
+When tailscale is on PATH and the node is logged in, the Tailscale operator
+is set to ${LOGIN_USER} so omarchy-tailscale-receive can receive Taildrop
+files. If Tailscale is not up yet, the step logs
+sudo tailscale set --operator=${LOGIN_USER}
+and continues. --dry-run prints that command and does not change the setting.
+
 Run as the Omarchy user (not root). sudo is used where a step needs it.
 EOF
 }
@@ -2376,6 +2382,104 @@ reboot_reason() {
   return 1
 }
 
+# omarchy-tailscale-receive (Omarchy 4.6) runs `tailscale file get` as the
+# login user. On failure it sleeps 10 seconds and retries. Taildrop answers
+# "Access denied: file access denied" until that user is the operator.
+# Tailscale's hint is `sudo tailscale set --operator=$USER`. In a root
+# shell, $USER is root. LOGIN_USER is this playbook's account, and it is
+# expanded before sudo so the operator is not root.
+step_tailscale_operator() {
+  local later state json prefs operator rc
+  step "Tailscale operator"
+
+  case $LOGIN_USER in
+    "" | root | -*)
+      die "refusing to set the Tailscale operator to '${LOGIN_USER:-}'"
+      ;;
+  esac
+
+  printf -v later 'sudo tailscale set --operator=%q' "$LOGIN_USER"
+
+  if ! command -v tailscale >/dev/null 2>&1; then
+    log "tailscale is not on PATH. Skipping. When Tailscale is installed and the node is logged in, run: $later"
+    return 0
+  fi
+
+  # status --json exits 0 even when the node is logged out. BackendState is
+  # what says whether tailscaled is up and the node is logged in. Running and
+  # Starting are the states tailscale itself treats as up. sudo -n is tried
+  # first so a user who is not the operator yet can still read status.
+  state=""
+  json=""
+  set +e
+  json=$(sudo -n tailscale status --json 2>/dev/null)
+  rc=$?
+  if [[ $rc -ne 0 || -z $json ]]; then
+    json=$(tailscale status --json 2>/dev/null)
+    rc=$?
+  fi
+  set -e
+  if [[ $rc -eq 0 && -n $json ]]; then
+    state=$(jq -r '.BackendState // empty' <<<"$json" 2>/dev/null || true)
+  fi
+  unset json
+
+  case $state in
+    Running | Starting) ;;
+    "")
+      if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet tailscaled; then
+        log "tailscaled is running, but the login state could not be read. Skipping. When the node is logged in, run: $later"
+      else
+        log "Tailscale is not up. Skipping. When tailscaled is running and the node is logged in, run: $later"
+      fi
+      return 0
+      ;;
+    *)
+      log "Tailscale is not up (BackendState is ${state}). Skipping. When the node is logged in, run: $later"
+      return 0
+      ;;
+  esac
+
+  # `tailscale get operator` prints only the username. Older builds do not
+  # have it. `tailscale debug prefs` is the fallback. That JSON includes the
+  # node private key, so only OperatorUser is kept and the document is not
+  # logged. A failed read still sets the operator: setting it again is harmless.
+  operator=""
+  set +e
+  operator=$(sudo -n tailscale get operator 2>/dev/null)
+  rc=$?
+  set -e
+  if [[ $rc -ne 0 ]]; then
+    operator=""
+    prefs=""
+    set +e
+    prefs=$(sudo -n tailscale debug prefs 2>/dev/null)
+    rc=$?
+    set -e
+    if [[ $rc -eq 0 && -n $prefs ]]; then
+      operator=$(jq -r '.OperatorUser // empty' <<<"$prefs" 2>/dev/null || true)
+      rc=0
+    fi
+    unset prefs
+  fi
+
+  if [[ $rc -eq 0 && $operator == "$LOGIN_USER" ]]; then
+    log "Tailscale operator is already ${LOGIN_USER}"
+    return 0
+  fi
+
+  if [[ $rc -ne 0 ]]; then
+    log "Could not read the current Tailscale operator. Setting it to ${LOGIN_USER}."
+  elif [[ -n $operator ]]; then
+    log "Tailscale operator is ${operator}. Setting it to ${LOGIN_USER}."
+  else
+    log "Tailscale operator is unset. Setting it to ${LOGIN_USER}."
+  fi
+
+  run sudo tailscale set --operator="$LOGIN_USER"
+  changed "set Tailscale operator to ${LOGIN_USER}"
+}
+
 step_summary() {
   local reason item
   step "Summary"
@@ -2468,6 +2572,7 @@ main() {
   step_data_drive
   step_steam_library
   step_touchscreen
+  step_tailscale_operator
   step_summary
 }
 
