@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # Rebuild a copy of Omarchy's Agents bar panel without the
-# "Make something cool" starter tiles (theme / plugin / app).
+# "Make something cool" starter tiles (theme / plugin / app, and game on 4.6).
 # Re-run after `omarchy update` to pick up upstream changes.
+#
+# Two Panel.qml layouts are patched:
+#   pre-4.6  visible: root.addStage === "" && !root.blankSlate   (separator and column)
+#   4.6      readonly property bool starterShown, bound as visible: root.starterShown
+# The helper exits before replacing the plugin copy or editing shell.json when
+# no visibility anchor is present.
 set -euo pipefail
 src=/usr/share/omarchy/shell/plugins/agents
 dst="$HOME/.config/omarchy/plugins/local.agents"
@@ -17,12 +23,72 @@ m["id"] = "local.agents"; m["name"] = "Agents (no starters)"
 m["barWidget"]["displayName"] = "Agents (no starters)"
 (d/"manifest.json").write_text(json.dumps(m, indent=2) + "\n")
 p = d/"Panel.qml"; s = p.read_text()
-s, n1 = re.subn(r"readonly property var starterPrompts: \[.*?\n  \]", "readonly property var starterPrompts: []", s, flags=re.S)
-i = s.find("// ---------- Make something ----------")
-if n1 != 1 or i < 0: sys.exit("Panel.qml layout changed; patch anchors not found")
+s, n1 = re.subn(
+    r"readonly property var starterPrompts: \[.*?\n  \]",
+    "readonly property var starterPrompts: []",
+    s,
+    flags=re.S,
+)
+if n1 != 1:
+    sys.exit("Panel.qml layout changed; patch anchors not found")
+
+# Omarchy 4.6 openMakes does starterPrompts[0].kind. An empty array yields
+# undefined, and reading .kind throws in QML's JavaScript. Return first so
+# that call is unreachable. Any other unguarded [0] read is wrapped, or the
+# patch fails instead of shipping a throw.
+fn = re.compile(
+    r"function openMakes\(index\) \{\n"
+    r"([ \t]+)makesOpenIndex = index\n"
+    r"\1Qt\.callLater\(function\(\) \{ pointAt\(\"make:\" \+ starterPrompts\[0\]\.kind, index\) \}\)\n"
+)
+
+def guard_open_makes(match):
+    ind = match.group(1)
+    return (
+        "function openMakes(index) {\n"
+        f"{ind}if (starterPrompts.length === 0) return\n"
+        f"{ind}makesOpenIndex = index\n"
+        f"{ind}Qt.callLater(function() {{ pointAt(\"make:\" + starterPrompts[0].kind, index) }})\n"
+    )
+
+s, n_fn = fn.subn(guard_open_makes, s, count=1)
+raw_index = list(re.finditer(r"starterPrompts\[0\]", s))
+if not (n_fn == 1 and len(raw_index) == 1):
+    s, _n_idx = re.subn(
+        r"starterPrompts\[0\]\.kind",
+        '(starterPrompts.length > 0 ? starterPrompts[0].kind : "")',
+        s,
+    )
+    if re.search(r"starterPrompts\[0\](?!\.kind)", s):
+        sys.exit("Panel.qml layout changed; starterPrompts[0] is unguarded")
+
+marker = "// ---------- Make something ----------"
+i = s.find(marker)
+if i < 0:
+    sys.exit("Panel.qml layout changed; patch anchors not found")
 head, tail = s[:i], s[i:]
-tail, n2 = re.subn(r'visible: root\.addStage === "" && !root\.blankSlate', "visible: false", tail, count=2)
-if n2 != 2: sys.exit("Make-something section not found")
+
+# 4.6 hides the section, and the keyboard tile rows, through starterShown.
+prop = re.compile(r"^([ \t]*)(?:readonly )?property bool starterShown:.*$", re.M)
+n_prop = len(prop.findall(head))
+old_vis = r'visible: root\.addStage === "" && !root\.blankSlate'
+n_old = len(re.findall(old_vis, tail))
+new_vis = r"visible: root\.starterShown\b"
+n_new = len(re.findall(new_vis, tail))
+if n_prop == 1:
+    head = prop.sub(r"\1readonly property bool starterShown: false", head, count=1)
+    if n_new:
+        tail = re.sub(new_vis, "visible: false", tail)
+    elif n_old == 2:
+        tail = re.sub(old_vis, "visible: false", tail, count=2)
+elif n_prop > 1:
+    sys.exit("Make-something section not found")
+elif n_old == 2:
+    tail = re.sub(old_vis, "visible: false", tail, count=2)
+elif n_new >= 2:
+    tail = re.sub(new_vis, "visible: false", tail)
+else:
+    sys.exit("Make-something section not found")
 p.write_text(head + tail)
 PY
 rm -rf "$dst"; mv "$tmp/local.agents" "$dst"
