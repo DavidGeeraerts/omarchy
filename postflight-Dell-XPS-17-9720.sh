@@ -150,6 +150,28 @@ pkg_add() {
   changed "installed $pkg"
 }
 
+# Same install as pkg_add. A failure logs a warning and returns success.
+# Ladybird is pre-alpha, so a missing package must not stop the playbook.
+# --dry-run prints `omarchy pkg add` and does not install.
+pkg_add_optional() {
+  local pkg=$1
+  if pkg_installed "$pkg"; then
+    log "$pkg already installed"
+    return 0
+  fi
+  if [[ $DRY_RUN -eq 1 ]]; then
+    run omarchy pkg add "$pkg"
+    changed "installed $pkg"
+    return 0
+  fi
+  if omarchy pkg add "$pkg"; then
+    changed "installed $pkg"
+    return 0
+  fi
+  log "WARNING: omarchy pkg add $pkg failed. Continuing."
+  return 0
+}
+
 # Default Omarchy packages this machine does not keep. obsidian is in Arch
 # extra and is part of the Omarchy install set. It is not in any install list
 # in this repo. omarchy update may not put it back; the drop still runs after
@@ -668,6 +690,12 @@ step_packages() {
   # and does not install.
   pkg_add remmina
   pkg_add freerdp
+  # Ladybird is pre-alpha (https://ladybird.org). ladybird-bin is in the
+  # Omarchy package repository (pkgs.omarchy.org), not Arch extra and not
+  # the AUR. Same install path as flea: omarchy pkg add, skipped when
+  # pacman -Q ladybird-bin already succeeds. A failure logs a warning and
+  # the playbook continues. This does not set the default browser.
+  pkg_add_optional ladybird-bin
   ensure_multilib
 
   # Steam: bin/omarchy-install-gaming-steam installs lib32 drivers first
