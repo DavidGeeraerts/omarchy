@@ -1111,11 +1111,18 @@ step_agents_nostarters() {
   # omarchy update picks up upstream Agents panel changes.
   # The script moves the patched tree into plugins/. That directory appears
   # when a user plugin is installed; this step runs before those plugins.
+  # A layout the helper does not recognize exits before it replaces
+  # local.agents or edits shell.json. That is cosmetic, so log it and continue.
   if [[ $DRY_RUN -eq 0 ]]; then
     mkdir -p -- "$HOME/.config/omarchy/plugins"
   fi
   log "running omarchy-agents-nostarters"
-  run "$dest"
+  if [[ $DRY_RUN -eq 1 ]]; then
+    run "$dest"
+  elif ! "$dest"; then
+    log "WARNING: Agents panel patch skipped: upstream layout changed"
+    return 0
+  fi
   changed "Agents panel without the Make something cool starter tiles"
 }
 
