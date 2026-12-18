@@ -1,12 +1,20 @@
 # omarchy
 
-Personal playbook for a Dell XPS 17 9720 (GPU hybrid laptop) on Omarchy 4.5 (Quattro: Quickshell bar, Lua Hyprland config). Intel Iris Xe plus NVIDIA RTX 3060 Mobile, user `maquis`, timezone `America/Los_Angeles`, US keyboard, Btrfs on LUKS with Limine.
+Personal playbook for [Omarchy](https://omarchy.org/).
 
-Any other Omarchy system uses [`post-install-omarchy-generic.sh`](post-install-omarchy-generic.sh). That script is the hardware-agnostic baseline. See [Which script](#which-script).
+Omarchy non-specifics systems use [`post-install-omarchy-generic.sh`](post-install-omarchy-generic.sh). That script is the hardware-agnostic baseline. See [Which script](#which-script).
 
-System snapshot: [fastfetch.md](fastfetch.md), captured 2026-11-14.
 
-## Pre-install: BIOS settings
+## Laptops
+- Dell XPS 17 9720 (GPU hybrid laptop)
+- Dell Latitude 5540 (GPU hybrid laptop)
+  
+Intel Iris Xe plus NVIDIA RTX 3060 Mobile, user `maquis`, timezone `America/Los_Angeles`, US keyboard, Btrfs on LUKS with Limine.
+
+
+## Notes
+
+### Pre-install: BIOS settings
 
 Do these in the Dell firmware setup before the Omarchy ISO boots. Press F2 at the logo. The key and the menu names vary by model. This is a checklist so later firmware choices can be added here.
 
@@ -21,7 +29,7 @@ echo Disabled | sudo tee $A/current_value
 
 `current_value` is not readable by the login user, so `cat` of that file needs sudo. `sudo cat` shows it. The `echo` line is what stages `Disabled`.
 
-## Install-time config
+### Install-time config
 
 Omarchy does not read a single preseed file from this repo. The Quattro ISO installs unattended when it finds a second drive labeled `cidata` (or `CIDATA`) and copies a fixed set of files into `/root`. That loader is `configs/airootfs/usr/local/bin/omarchy-cidata-load` in [omacom/omarchy-iso](https://github.com/omacom/omarchy-iso) (branch `quattro`). The required pair is `user_configuration.json` plus `user_credentials.json`. `user_encrypt_installation.txt` containing `true` is the flag the orchestrator reads for an encrypted install.
 
@@ -99,9 +107,9 @@ An encrypted unattended install still stops at the LUKS passphrase on first boot
 
 Git name and email are not part of the install. After first login: `omarchy setup git --name "Your Name" --email you@example.com`.
 
-## Post-install
+### Post-install
 
-### Which script
+#### Which script
 
 | Machine | Script |
 | --- | --- |
@@ -230,7 +238,7 @@ The step runs only when `tailscale` is on `PATH` and `tailscale status --json` r
 
 Printable 3×5 index cards and an Anki deck for every binding, including the two Grok overrides above, are in [flashcards/README.md](flashcards/README.md). They were generated from the Omarchy 4.5.0-3 Hyprland Lua files in `flashcards/source/`. Anki is installed by post-install.sh, or run `sudo pacman -S anki`.
 
-## Child laptop
+### Child laptop
 
 [`prepare-child-laptop.sh`](prepare-child-laptop.sh) prepares an Omarchy laptop for a child. It is not a post-install script. It does not change BIOS settings, Secure Boot, a bootloader password, or which packages are installed.
 
