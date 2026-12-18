@@ -15,7 +15,8 @@
 # below. Credential rotation is first on that run. --interactive asks with
 # gum, then runs the selected steps in that same order. The checklist returns
 # the terminal before any step runs, because passwd and cryptsetup
-# luksChangeKey read /dev/tty. --steps names a subset. --packages limits the
+# luksChangeKey read /dev/tty. Security questions offer Yes, No, and Skip.
+# --steps names a subset. --packages limits the
 # actions inside step_packages. vlc stays off unless it is named. --dry-run
 # prints the plan and does not change the system.
 #
@@ -37,6 +38,8 @@ declare -A STEP_SELECTED=()
 # Set during --interactive after the login and LUKS checks. A plain run
 # never reads it. step_rotate_credentials does its own checks.
 TEMP_CREDENTIALS_ACTIVE=0
+# Yes, No, or Skip from the latest security question. A plain run never reads it.
+SECURITY_ANSWER=
 
 # A plain run calls these functions in this order. --steps and --interactive
 # use the same order, skipping anything that was not selected.
@@ -124,15 +127,19 @@ with the other flags.
 
 --interactive checks the login password and the LUKS passphrase before the
 checklist. When the temporary password is still active, credential rotation
-stays selected and runs first unless that line is cleared and the skip is
-confirmed. The checklist and its questions finish and give the terminal back
-before any step runs. passwd and cryptsetup luksChangeKey read /dev/tty, and
-sudo may prompt.
+stays selected and runs first unless that line is cleared. Clearing it asks
+whether to rotate. Yes rotates and runs first. Skip leaves the temporary
+password and continues. No cancels before any step runs. Yes starts
+highlighted. The checklist and its questions finish and give the terminal
+back before any step runs. passwd and cryptsetup luksChangeKey read
+/dev/tty, and sudo may prompt.
 
 SECURITY steps are their own lines. They are not folded into another step.
 Claude removal prints the mise tool, the paths, and the claude-desktop
-package, then asks. The question defaults to no. --steps asks the same way.
-Press y to remove Claude.
+package, then asks with Yes, No, and Skip. Yes removes Claude. Skip leaves
+it and continues. No cancels before any step runs. Skip starts highlighted.
+--steps asks the same way and needs gum for that question. This script does
+not install gum.
 
 --interactive cannot be combined with --steps or --packages.
 --packages together with --steps requires step_packages in the step list.
@@ -2216,6 +2223,41 @@ require_gum() {
   fi
 }
 
+# Yes, No, or Skip. $1 is the header. $2 is the row the cursor starts on.
+# Enter submits that row. Yes runs the security step. Skip leaves it out and
+# continues. No cancels before any step runs. Esc cancels the same way.
+# A pipe cannot answer this: gum reads the terminal.
+ask_security_choice() {
+  local header=$1
+  local highlight=$2
+  local chosen rc
+  case $highlight in
+    Yes | No | Skip) ;;
+    *) die "internal error: security highlight must be Yes, No, or Skip" ;;
+  esac
+  if [[ ! -r /dev/tty ]]; then
+    die "this security question needs a terminal. Refusing to continue."
+  fi
+  if ! command -v gum >/dev/null 2>&1; then
+    die "gum is required to ask this security question. Omarchy ships gum; install it and run this again. This script does not install gum."
+  fi
+  set +e
+  chosen=$(
+    gum choose --height 3 --header "$header" --selected "$highlight" \
+      Yes No Skip </dev/tty
+  )
+  rc=$?
+  set -e
+  if [[ $rc -ne 0 ]]; then
+    die "cancelled. No steps ran."
+  fi
+  chosen=${chosen%$'\r'}
+  case $chosen in
+    Yes | No | Skip) SECURITY_ANSWER=$chosen ;;
+    *) die "unexpected security choice: ${chosen:-empty}" ;;
+  esac
+}
+
 # $1 is the question. $2 is "no" to highlight No (press y for Yes).
 # stdin is the terminal, so a pipe cannot answer passwd later or this prompt.
 gum_confirm() {
@@ -2263,7 +2305,7 @@ step_choice_label() {
   local text
   text="$name - $(step_blurb "$name")"
   if [[ $name == step_rotate_credentials && $TEMP_CREDENTIALS_ACTIVE -eq 1 ]]; then
-    text="$text Temporary password is still active. Clear this line to skip it."
+    text="$text Temporary password is still active. Clear this line to be asked whether to rotate."
   fi
   printf '%s\n' "$text"
 }
@@ -2290,36 +2332,32 @@ describe_claude_removal() {
   done
 }
 
-# Returns 0 when the user says yes. Defaults to no.
+# Skip starts highlighted, so Enter does not remove Claude.
 confirm_claude_removal() {
-  local answer
   describe_claude_removal
   if [[ $DRY_RUN -eq 1 ]]; then
-    log "dry-run: a yes still does not remove anything."
+    log "dry-run: Yes still does not remove anything."
   fi
-  if [[ $RUN_MODE == interactive ]]; then
-    log "Press y to remove Claude. Press n or Enter to leave it."
-    gum_confirm "Remove Claude Code and Claude desktop?" no
-    return
-  fi
-  if [[ ! -r /dev/tty ]]; then
-    die "Claude removal needs a terminal to confirm. Refusing to continue."
-  fi
-  printf 'Remove Claude Code and Claude desktop? [y/N] ' >/dev/tty
-  if ! IFS= read -r answer </dev/tty; then
-    die "could not read the Claude removal confirmation"
-  fi
-  [[ $answer == y || $answer == Y || $answer == yes || $answer == YES ]]
+  log "Yes removes Claude. Skip leaves it and continues. No cancels before any step runs."
+  log "Skip is highlighted. Claude is removed only when you choose Yes."
+  ask_security_choice $'Remove Claude Code and Claude desktop?\nYes removes it. Skip leaves it and continues. No cancels the run.' Skip
 }
 
-# Drops step_remove_claude unless the user says yes. A full run never calls this.
+# Yes keeps the step. Skip drops it and continues. No cancels the run.
+# A full run never calls this.
 gate_claude_removal() {
   step_chosen step_remove_claude || return 0
-  if confirm_claude_removal; then
-    return 0
-  fi
-  unset 'STEP_SELECTED[step_remove_claude]'
-  log "Skipped Claude removal."
+  confirm_claude_removal
+  case $SECURITY_ANSWER in
+    Yes) ;;
+    Skip)
+      unset 'STEP_SELECTED[step_remove_claude]'
+      log "Skipped Claude removal."
+      ;;
+    No)
+      die "cancelled. Claude removal was declined. No steps ran."
+      ;;
+  esac
 }
 
 selection_nonempty() {
@@ -2406,7 +2444,7 @@ interactive_select() {
 
   header=$'Steps run in the script order. x or space toggles a line. Enter accepts.\nSECURITY lines stay out of the run unless that line stays selected.'
   if [[ $TEMP_CREDENTIALS_ACTIVE -eq 1 ]]; then
-    header+=$'\nThe temporary password is still active. Clear the first line only when you mean to skip credential rotation.'
+    header+=$'\nThe temporary password is still active. Clear the first line to be asked whether to rotate. Yes is highlighted there.'
   fi
   labels=()
   pre=()
@@ -2443,17 +2481,25 @@ interactive_select() {
     fi
   fi
 
-  # Credential rotation is not added back quietly. Clearing it while the
-  # temporary password is active asks, and only y skips it.
+  # Clearing rotation while the temporary password is active asks. Yes is
+  # highlighted, so Enter rotates. Skip is the only way to leave it out.
   if [[ $TEMP_CREDENTIALS_ACTIVE -eq 1 ]] && ! step_chosen step_rotate_credentials; then
     log "The temporary password is still active, and credential rotation was cleared."
-    log "Press y to skip it. Press n or Enter to put it back. It runs first."
-    if gum_confirm "Skip credential rotation? The temporary password stays in place." no; then
-      log "Credential rotation skipped by choice."
-    else
-      STEP_SELECTED[step_rotate_credentials]=1
-      log "Credential rotation stays selected and runs first."
-    fi
+    log "Yes rotates the credentials and runs first. Skip leaves the temporary password and continues. No cancels before any step runs."
+    log "Yes is highlighted. Rotation is left out only when you choose Skip."
+    ask_security_choice $'Rotate the temporary credentials?\nYes rotates them and runs first. Skip leaves the temporary password and continues. No cancels the run.' Yes
+    case $SECURITY_ANSWER in
+      Yes)
+        STEP_SELECTED[step_rotate_credentials]=1
+        log "Credential rotation stays selected and runs first."
+        ;;
+      Skip)
+        log "Credential rotation skipped by choice. The temporary password stays in place."
+        ;;
+      No)
+        die "cancelled. Credential rotation was declined. No steps ran."
+        ;;
+    esac
   fi
 
   gate_claude_removal
