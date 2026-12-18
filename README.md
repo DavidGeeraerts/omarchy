@@ -4,13 +4,9 @@ Personal playbook for [Omarchy](https://omarchy.org/).
 
 Omarchy non-specifics systems use [`post-install-omarchy-generic.sh`](post-install-omarchy-generic.sh). That script is the hardware-agnostic baseline. See [Which script](#which-script).
 
-
 ## Laptops
 - Dell XPS 17 9720 (GPU hybrid laptop)
 - Dell Latitude 5540 (GPU hybrid laptop)
-  
-Intel Iris Xe plus NVIDIA RTX 3060 Mobile, user `maquis`, timezone `America/Los_Angeles`, US keyboard, Btrfs on LUKS with Limine.
-
 
 ## Notes
 
