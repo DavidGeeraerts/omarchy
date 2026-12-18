@@ -29,6 +29,13 @@ UNDOS=()
 HOSTS_FILE=/etc/hosts
 HOSTS_BEGIN='# omarchy-child-laptop begin'
 HOSTS_END='# omarchy-child-laptop end'
+# The published list David named. It is the unified adware+malware file plus
+# the fakenews, gambling, porn, and social extensions.
+HOSTS_URL='https://raw.githubusercontent.com/StevenBlack/hosts/master/alternates/fakenews-gambling-porn-social/hosts'
+HOSTS_TITLE='# Title: StevenBlack/hosts with the fakenews, gambling, porn and social extensions'
+# Set from the download's SHA256 before the file is merged. A later run that
+# downloads the same bytes sees this line and does not rewrite /etc/hosts.
+HOSTS_STAMP=''
 # Family filter. 1.1.1.1 is Cloudflare's unfiltered resolver and is not used.
 FAMILY_IPV4='1.1.1.3 1.0.0.3'
 FAMILY_IPV6='2606:4700:4700::1113 2606:4700:4700::1003'
@@ -71,7 +78,9 @@ Steps:
   1. Set a root password with passwd (the password is not stored).
   2. Remove that account from sudo, after you have logged in as root
      on a text console. Refuses if that would remove the last admin path.
-  3. Optionally point chosen domains at 0.0.0.0 in /etc/hosts.
+  3. Install the StevenBlack hosts list at
+     https://raw.githubusercontent.com/StevenBlack/hosts/master/alternates/fakenews-gambling-porn-social/hosts
+     Localhost and hostname lines in /etc/hosts are kept.
   4. Set Cloudflare for Families as the DNS resolver, in the place this
      machine actually gets DNS from.
   5. UFW: default outgoing deny, allow DHCP and DNS out, leave loopback.
@@ -168,22 +177,6 @@ backup_file() {
 valid_user_name() {
   local name=$1
   [[ $name =~ ^[A-Za-z_][A-Za-z0-9_-]*\$?$ ]]
-}
-
-valid_domain() {
-  local name=$1
-  local label
-  [[ ${#name} -le 253 ]] || return 1
-  [[ $name == *.* ]] || return 1
-  [[ $name =~ ^[A-Za-z0-9.-]+$ ]] || return 1
-  [[ $name != .* && $name != *. && $name != *..* ]] || return 1
-  [[ $name != *.-* && $name != *-.* ]] || return 1
-  IFS='.' read -r -a labels <<<"$name"
-  [[ ${#labels[@]} -ge 2 ]] || return 1
-  for label in "${labels[@]}"; do
-    [[ -n $label && ${#label} -le 63 ]] || return 1
-    [[ $label =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ ]] || return 1
-  done
 }
 
 list_passwd() {
@@ -1160,142 +1153,225 @@ step_sudo() {
 }
 
 # --- hosts -------------------------------------------------------------------
+# StevenBlack's published file starts with its own header and localhost lines.
+# Those are kept inside the marker. The machine's own localhost, hostname, and
+# other non-block lines stay above the marker so a hostname such as
+# 127.0.1.1 is not discarded.
 
-line_blocks_domain() {
-  local line=$1 domain=$2
-  local -a fields=()
-  [[ $line =~ ^[[:space:]]*# ]] && return 1
-  read -r -a fields <<<"$line"
-  [[ ${#fields[@]} -ge 2 && ${fields[0]} == 0.0.0.0 && ${fields[1]} == "$domain" ]]
-}
-
-hosts_missing_domains() {
-  local file=$1
-  shift
-  local domain line found
-  HOSTS_MISSING=()
-  for domain in "$@"; do
-    found=0
-    if [[ -f $file ]]; then
-      while IFS= read -r line || [[ -n $line ]]; do
-        if line_blocks_domain "$line" "$domain"; then
-          found=1
-          break
-        fi
-      done <"$file"
-    fi
-    if [[ $found -eq 0 ]]; then
-      HOSTS_MISSING+=("$domain")
+collect_local_names() {
+  local short='' fqdn='' from_file='' item
+  LOCAL_NAMES=(
+    localhost localhost.localdomain local broadcasthost
+    ip6-localhost ip6-loopback ip6-localnet ip6-mcastprefix
+    ip6-allnodes ip6-allrouters ip6-allhosts
+  )
+  if have_cmd hostname; then
+    short=$(hostname -s 2>/dev/null || true)
+    fqdn=$(hostname -f 2>/dev/null || true)
+  fi
+  if [[ -r /etc/hostname ]]; then
+    from_file=$(awk 'NF { print; exit }' /etc/hostname | tr -d '[:space:]')
+  fi
+  for item in "$short" "$fqdn" "$from_file"; do
+    [[ -n $item && $item != localhost ]] || continue
+    LOCAL_NAMES+=("$item")
+    if [[ $item != *.* ]]; then
+      LOCAL_NAMES+=("${item}.localdomain" "${item}.local")
     fi
   done
 }
 
-write_hosts_block() {
-  local file=$1
-  shift
-  local -a add=("$@")
-  local tmp line begin_count=0 end_count=0 domain
-  tmp=$(mktemp)
-  if [[ -f $file ]]; then
+hosts_name_is_local() {
+  local name=$1
+  local known
+  [[ ${#LOCAL_NAMES[@]} -gt 0 ]] || return 1
+  for known in "${LOCAL_NAMES[@]}"; do
+    [[ $name == "$known" ]] && return 0
+  done
+  return 1
+}
+
+# A third-party block is dropped from the preserved section because the
+# StevenBlack list replaces it. Localhost, the hostname, and LAN addresses stay.
+hosts_line_is_third_party() {
+  local line=$1
+  local -a fields=()
+  local addr name i
+  [[ $line =~ ^[[:space:]]*$ ]] && return 1
+  [[ $line =~ ^[[:space:]]*# ]] && return 1
+  read -r -a fields <<<"$line"
+  [[ ${#fields[@]} -ge 2 ]] || return 1
+  addr=${fields[0]}
+  if [[ $addr == 127.0.1.1 ]]; then
+    return 1
+  fi
+  if [[ $addr != 0.0.0.0 && $addr != 127.0.0.1 && $addr != ::1 ]]; then
+    return 1
+  fi
+  for ((i = 1; i < ${#fields[@]}; i++)); do
+    name=${fields[$i]}
+    if hosts_name_is_local "$name"; then
+      continue
+    fi
+    # A short name on the loopback address is a hostname alias, not a block.
+    # Block names in this list contain a dot.
+    if [[ $addr != 0.0.0.0 && $name != *.* && $name != *:* ]]; then
+      continue
+    fi
+    return 0
+  done
+  return 1
+}
+
+# Writes the merged hosts file to dest. current may be missing.
+merge_hosts_file() {
+  local current=$1
+  local steven=$2
+  local dest=$3
+  local tmp line in_block=0 begin_count=0 end_count=0
+  local -a kept=()
+  [[ -f $steven ]] || return 1
+  collect_local_names
+  if [[ -f $current ]]; then
     while IFS= read -r line || [[ -n $line ]]; do
       if [[ $line == "$HOSTS_BEGIN" ]]; then
         begin_count=$((begin_count + 1))
-        printf '%s\n' "$line" >>"$tmp"
+        in_block=1
         continue
       fi
       if [[ $line == "$HOSTS_END" ]]; then
         end_count=$((end_count + 1))
-        for domain in "${add[@]}"; do
-          printf '0.0.0.0 %s\n' "$domain" >>"$tmp"
-        done
-        printf '%s\n' "$line" >>"$tmp"
+        in_block=0
         continue
       fi
-      printf '%s\n' "$line" >>"$tmp"
-    done <"$file"
+      [[ $in_block -eq 1 ]] && continue
+      if hosts_line_is_third_party "$line"; then
+        continue
+      fi
+      kept+=("$line")
+    done <"$current"
   fi
-  if [[ $begin_count -ne $end_count || $begin_count -gt 1 ]]; then
-    rm -f -- "$tmp"
-    die "$file has an unmatched $HOSTS_BEGIN / $HOSTS_END marker. It was not changed."
+  if [[ $begin_count -ne $end_count ]]; then
+    log "$current has an unmatched hosts marker. It was not changed."
+    return 1
   fi
-  if [[ $begin_count -eq 0 ]]; then
-    printf '%s\n' "$HOSTS_BEGIN" >>"$tmp"
-    for domain in "${add[@]}"; do
-      printf '0.0.0.0 %s\n' "$domain" >>"$tmp"
-    done
-    printf '%s\n' "$HOSTS_END" >>"$tmp"
-  fi
-  if [[ -f $file ]]; then
-    chmod --reference="$file" "$tmp"
-    chown --reference="$file" "$tmp" 2>/dev/null || true
+  tmp=$(mktemp)
+  {
+    if [[ ${#kept[@]} -gt 0 ]]; then
+      printf '%s\n' "${kept[@]}"
+    fi
+    printf '%s\n' "$HOSTS_BEGIN" "$HOSTS_STAMP"
+    cat -- "$steven"
+    if [[ -s $steven ]] && [[ $(tail -c 1 -- "$steven") != $'\n' ]]; then
+      printf '\n'
+    fi
+    printf '%s\n' "$HOSTS_END"
+  } >"$tmp"
+  if [[ -f $current ]]; then
+    chmod --reference="$current" "$tmp"
+    chown --reference="$current" "$tmp" 2>/dev/null || true
   else
     chmod 644 "$tmp"
   fi
-  mv -f -- "$tmp" "$file"
+  mv -f -- "$tmp" "$dest"
+}
+
+# Rejects an error page or a different StevenBlack variant. The master URL
+# changes over time, so the check is the file's own title, not a frozen hash.
+stevenblack_download_ok() {
+  local file=$1
+  local bytes
+  [[ -s $file ]] || return 1
+  bytes=$(wc -c <"$file" | tr -d '[:space:]')
+  [[ $bytes =~ ^[0-9]+$ && $bytes -gt 100000 ]] || return 1
+  grep -qxF -- "$HOSTS_TITLE" "$file" || return 1
+  grep -q -- '^0\.0\.0\.0 ' "$file" || return 1
+}
+
+fetch_stevenblack_hosts() {
+  local dest=$1
+  if ! have_cmd curl; then
+    log "curl is not available, so the hosts list was not downloaded. $HOSTS_FILE was not changed."
+    return 1
+  fi
+  if ! have_cmd sha256sum; then
+    log "sha256sum is not available, so the download cannot be recorded. $HOSTS_FILE was not changed."
+    return 1
+  fi
+  log "Fetching $HOSTS_URL"
+  if ! curl -fsSL --proto '=https' --tlsv1.2 --retry 2 --retry-delay 1 --max-time 60 --output "$dest" "$HOSTS_URL"; then
+    log "The download failed. $HOSTS_FILE was not changed."
+    rm -f -- "$dest"
+    return 1
+  fi
+  if ! stevenblack_download_ok "$dest"; then
+    log "The download is not the StevenBlack fakenews-gambling-porn-social list. $HOSTS_FILE was not changed."
+    rm -f -- "$dest"
+    return 1
+  fi
+  HOSTS_FETCH_SHA256=$(sha256sum -- "$dest" | awk 'NR == 1 { print $1; exit }')
+  if [[ ! $HOSTS_FETCH_SHA256 =~ ^[0-9a-f]{64}$ ]]; then
+    log "Could not read a SHA256 for the download. $HOSTS_FILE was not changed."
+    rm -f -- "$dest"
+    return 1
+  fi
+  HOSTS_STAMP="# omarchy-child-laptop stevenblack ${HOSTS_FETCH_SHA256}"
+  log "Download SHA256 is ${HOSTS_FETCH_SHA256}"
 }
 
 step_hosts() {
   step "Hosts file"
   log "/etc/hosts is the local name table. The resolver uses it before DNS."
-  log "A line like '0.0.0.0 example.com' makes that name point nowhere, which blocks it for software that honors the hosts file."
-  log "This does not block an IP address typed into a browser, and it does not block the name over IPv6. An AAAA lookup can still succeed."
-  log "Entries are added only when you ask, between these markers:"
-  log "  $HOSTS_BEGIN"
-  log "  $HOSTS_END"
-  log "The file is backed up before it is edited."
-  if [[ ! -e $HOSTS_FILE && $DRY_RUN -eq 0 ]]; then
-    log "$HOSTS_FILE does not exist."
-  fi
+  log "This step installs one StevenBlack hosts file:"
+  log "  $HOSTS_URL"
+  log "That file is the unified adware and malware list plus the fakenews, gambling, porn, and social extensions."
+  log "It is downloaded over HTTPS from that URL. The script keeps the file only when its first lines identify that variant and it contains 0.0.0.0 block lines."
+  log "The SHA256 of the download is written into $HOSTS_FILE. A later run that downloads the same bytes does not rewrite the file."
+  log "A failed download, or a file that is not this list, leaves $HOSTS_FILE unchanged."
+  log "StevenBlack's file has its own header and localhost lines. Those stay inside the marker block. Lines already in $HOSTS_FILE for localhost, the hostname, and other non-block addresses stay above the marker."
+  log "Names are pointed at 0.0.0.0, which does not block an IPv6 lookup or an address typed into a browser."
+  log "This download uses HTTPS, so it has to run before the firewall step denies outgoing web ports. If that download cannot complete, the hosts file is left as it is and the script continues."
   if [[ $DRY_RUN -eq 1 ]]; then
-    log "Would ask whether to add 0.0.0.0 lines for domains you type."
-    log "Would back up $HOSTS_FILE and append only domains that are not already pointed at 0.0.0.0."
-    changed "optionally block chosen domains in $HOSTS_FILE"
-    note_undo "Hosts: restore $HOSTS_FILE from the .bak copy, or delete the lines between the omarchy-child-laptop markers."
+    if [[ -f $HOSTS_FILE ]] && grep -q -- '^# omarchy-child-laptop stevenblack ' "$HOSTS_FILE"; then
+      log "$HOSTS_FILE already has a StevenBlack list from this script."
+      log "Would download the URL and rewrite the list only when its SHA256 differs."
+    else
+      log "Would ask before downloading, checking the file, backing up $HOSTS_FILE, and merging."
+    fi
+    changed "install $HOSTS_URL"
+    note_undo "Hosts: restore $HOSTS_FILE from the .bak copy written beside it, or delete the lines between the omarchy-child-laptop markers. Localhost and hostname lines above the marker stay."
     return 0
   fi
-  if ! ask_yes_no "Add site-blocking lines to $HOSTS_FILE?"; then
+  if ! ask_yes_no "Install this StevenBlack hosts list into $HOSTS_FILE?"; then
     log "Hosts file left unchanged."
     return 0
   fi
-  need_tty
-  log "Type one domain per line. A blank line ends the list. Nothing is written yet."
-  local -a wanted=()
-  local domain
-  while true; do
-    printf 'Domain (blank to finish): ' >/dev/tty
-    if ! IFS= read -r domain </dev/tty; then
-      break
-    fi
-    [[ -n $domain ]] || break
-    if ! valid_domain "$domain"; then
-      printf 'Skipping %s (not a domain name).\n' "$domain" >/dev/tty
-      continue
-    fi
-    wanted+=("$domain")
-  done
-  if [[ ${#wanted[@]} -eq 0 ]]; then
-    log "No domains entered. $HOSTS_FILE was not changed."
+  local downloaded
+  downloaded=$(mktemp)
+  if ! fetch_stevenblack_hosts "$downloaded"; then
+    rm -f -- "$downloaded"
+    CHANGES+=("hosts file unchanged: the download failed or was not the StevenBlack list")
+    note_undo "Hosts: nothing was written. Run the script again when HTTPS to raw.githubusercontent.com works. The firewall step, if it already ran, blocks that download."
     return 0
   fi
-  hosts_missing_domains "$HOSTS_FILE" "${wanted[@]}"
-  if [[ ${#HOSTS_MISSING[@]} -eq 0 ]]; then
-    log "Every one of those domains is already pointed at 0.0.0.0. $HOSTS_FILE was not changed."
+  if [[ -f $HOSTS_FILE ]] && grep -qxF -- "$HOSTS_STAMP" "$HOSTS_FILE"; then
+    log "This exact download is already in $HOSTS_FILE. It was not rewritten."
+    rm -f -- "$downloaded"
     return 0
   fi
-  log "These lines would be added:"
-  for domain in "${HOSTS_MISSING[@]}"; do
-    log "  0.0.0.0 $domain"
-  done
-  if ! ask_yes_no "Write those lines to $HOSTS_FILE?"; then
-    log "Hosts file left unchanged."
+  if [[ -e $HOSTS_FILE ]]; then
+    backup_file "$HOSTS_FILE"
+    note_undo "Hosts: restore $HOSTS_FILE from $LAST_BACKUP"
+  fi
+  if ! merge_hosts_file "$HOSTS_FILE" "$downloaded" "$HOSTS_FILE"; then
+    rm -f -- "$downloaded"
+    log "Hosts file was not replaced."
+    CHANGES+=("hosts file unchanged: the existing file has an unmatched marker")
     return 0
   fi
-  [[ -e $HOSTS_FILE ]] && backup_file "$HOSTS_FILE"
-  if [[ -n $LAST_BACKUP ]]; then
-    note_undo "Hosts: restore $HOSTS_FILE from $LAST_BACKUP or delete the omarchy-child-laptop block."
-  fi
-  write_hosts_block "$HOSTS_FILE" "${HOSTS_MISSING[@]}"
-  changed "pointed ${HOSTS_MISSING[*]} at 0.0.0.0 in $HOSTS_FILE"
+  rm -f -- "$downloaded"
+  note_undo "Hosts: delete the lines between the omarchy-child-laptop markers to drop the StevenBlack list. Localhost and hostname lines above the marker were kept."
+  changed "installed $HOSTS_URL (SHA256 ${HOSTS_FETCH_SHA256})"
 }
 
 # --- DNS ---------------------------------------------------------------------
