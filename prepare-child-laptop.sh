@@ -15,6 +15,8 @@
 #   bin/omarchy-dns writes /etc/NetworkManager/conf.d/20-omarchy-dns.conf,
 #   per-connection ipv4.dns and ipv6.dns, and /etc/systemd/resolved.conf.
 #   install/config/firewall.sh sets UFW to deny incoming and allow outgoing.
+# Uncomplicated Firewall:
+#   https://wiki.archlinux.org/title/Uncomplicated_Firewall
 # Cloudflare for Families (malware, phishing, and adult content):
 #   1.1.1.3  1.0.0.3  2606:4700:4700::1113  2606:4700:4700::1003
 #   https://developers.cloudflare.com/1.1.1.1/setup/#1.1.1.1-for-families
@@ -43,7 +45,9 @@ NM_DNS_CONF=/etc/NetworkManager/conf.d/20-omarchy-dns.conf
 RESOLVED_DROPIN=/etc/systemd/resolved.conf.d/omarchy-child-dns.conf
 RESOLV_CONF=/etc/resolv.conf
 
-# Outgoing allows. DHCP and DNS only. Web, updates, and sync stay blocked.
+# Outgoing allows. DHCP and DNS, plus the ports omarchy update and pacman use.
+# 443/tcp is always included. 80/tcp is added in the firewall step only when an
+# uncommented pacman Server line is http://. See the comment above step_firewall.
 # shellcheck disable=SC2034
 UFW_OUT_RULES=(
   '67/udp|udp|67|omarchy-child-dhcp'
@@ -52,6 +56,7 @@ UFW_OUT_RULES=(
   '53/tcp|tcp|53|omarchy-child-dns'
   '546/udp|udp|546|omarchy-child-dhcpv6'
   '547/udp|udp|547|omarchy-child-dhcpv6'
+  '443/tcp|tcp|443|omarchy-child-https'
 )
 
 STATE_DIR="${XDG_STATE_HOME:-${HOME:-/root}/.local/state}/omarchy-playbook"
@@ -68,9 +73,10 @@ Usage: ./prepare-child-laptop.sh [--dry-run]
 
 Prepares an Omarchy laptop for a child. It asks before each change.
 Run it as root, or as a user who can sudo: it will say so and re-run
-with sudo. Update first (omarchy update). The firewall step blocks
-outgoing traffic other than DHCP and DNS, so browsing, updates, and
-sync stop working after that.
+with sudo. The firewall denies outgoing traffic except DHCP, DNS, and
+the HTTP and HTTPS ports pacman and omarchy update need. Other ports,
+including chat and sync, stay closed. Browsers use the same web ports,
+so the hosts list and the family DNS are what still limit sites.
 
 The account is whichever you pick. It is not assumed.
 
@@ -83,7 +89,9 @@ Steps:
      Localhost and hostname lines in /etc/hosts are kept.
   4. Set Cloudflare for Families as the DNS resolver, in the place this
      machine actually gets DNS from.
-  5. UFW: default outgoing deny, allow DHCP and DNS out, leave loopback.
+  5. UFW: default outgoing deny. Allow DHCP, DNS, HTTPS, and HTTP when
+     a pacman mirror uses it. Leave loopback. Keyserver, git, and SSH
+     ports stay closed.
 
 Does not change BIOS settings, Secure Boot, the bootloader, or installed
 packages. Post-install locks root. Do not run post-install again after
@@ -1330,7 +1338,7 @@ step_hosts() {
   log "A failed download, or a file that is not this list, leaves $HOSTS_FILE unchanged."
   log "StevenBlack's file has its own header and localhost lines. Those stay inside the marker block. Lines already in $HOSTS_FILE for localhost, the hostname, and other non-block addresses stay above the marker."
   log "Names are pointed at 0.0.0.0, which does not block an IPv6 lookup or an address typed into a browser."
-  log "This download uses HTTPS, so it has to run before the firewall step denies outgoing web ports. If that download cannot complete, the hosts file is left as it is and the script continues."
+  log "The firewall allows outgoing HTTPS, so this download still works after that step. If the download fails, the hosts file is left as it is and the script continues."
   if [[ $DRY_RUN -eq 1 ]]; then
     if [[ -f $HOSTS_FILE ]] && grep -q -- '^# omarchy-child-laptop stevenblack ' "$HOSTS_FILE"; then
       log "$HOSTS_FILE already has a StevenBlack list from this script."
@@ -1351,7 +1359,7 @@ step_hosts() {
   if ! fetch_stevenblack_hosts "$downloaded"; then
     rm -f -- "$downloaded"
     CHANGES+=("hosts file unchanged: the download failed or was not the StevenBlack list")
-    note_undo "Hosts: nothing was written. Run the script again when HTTPS to raw.githubusercontent.com works. The firewall step, if it already ran, blocks that download."
+    note_undo "Hosts: nothing was written. Run the script again when HTTPS to raw.githubusercontent.com works. The child firewall allows that port."
     return 0
   fi
   if [[ -f $HOSTS_FILE ]] && grep -qxF -- "$HOSTS_STAMP" "$HOSTS_FILE"; then
@@ -1913,6 +1921,37 @@ before_allows_output() {
   grep -Eq -- '-A ufw6?-before-output .*RELATED,ESTABLISHED -j ACCEPT' "$file"
 }
 
+# Uncommented Server lines in pacman.conf and the Include files it names.
+# scheme is "http" or "https" or "ftp", matched only as the URL scheme.
+pacman_configs_use_scheme() {
+  local scheme=$1
+  shift
+  local file line
+  local -a files=("$@")
+  [[ ${#files[@]} -gt 0 ]] || return 1
+  for file in "${files[@]}"; do
+    [[ -f $file ]] || continue
+    while IFS= read -r line || [[ -n $line ]]; do
+      [[ $line =~ ^[[:space:]]*# ]] && continue
+      [[ $line =~ ^[[:space:]]*Server[[:space:]]*=[[:space:]]*"$scheme":// ]] && return 0
+    done <"$file"
+  done
+  return 1
+}
+
+pacman_config_files() {
+  local line path
+  [[ -f /etc/pacman.conf ]] || return 0
+  printf '%s\n' /etc/pacman.conf
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line =~ ^[[:space:]]*# ]] && continue
+    if [[ $line =~ ^[[:space:]]*Include[[:space:]]*=[[:space:]]*([^[:space:]#]+) ]]; then
+      path=${BASH_REMATCH[1]}
+      printf '%s\n' "$path"
+    fi
+  done </etc/pacman.conf
+}
+
 firewall_preflight() {
   local ok=0
   if ! before_allows_output /etc/ufw/before.rules; then
@@ -1935,16 +1974,47 @@ firewall_preflight() {
   return "$ok"
 }
 
+# omarchy update (bin/omarchy-update) reaches the network in these ways:
+#   pacman -Syu and keyring installs use Server lines. Omarchy's own repos and
+#   the shipped mirror lists are HTTPS (pkgs.omarchy.org, stable-mirror,
+#   mirror, rc-mirror). core/extra/multilib come from Include files, usually
+#   /etc/pacman.d/mirrorlist, which are also HTTPS on a current install.
+#   An uncommented http:// Server still needs port 80, so that port is opened
+#   only when one is present. ftp:// is not opened; none of the shipped lists
+#   use it.
+#   omarchy-update-keyring fetches pkgs@omarchy.org with gpg --auto-key-locate
+#   wkd, which is HTTPS, then pacman-key --populate from the package on disk.
+#   It does not call a public HKP keyserver, so 11371 stays closed.
+#   omarchy-update-dev is git pull of the checkout. yay -Sua clones the AUR
+#   and mise up downloads tools. Those remotes are HTTPS. git:// (9418) and
+#   SSH (22) stay closed. A PKGBUILD that is not http(s) will fail.
+#   UFW cannot tell pacman from a browser on 80 or 443. The hosts list and
+#   Cloudflare for Families still apply to names. Other ports stay denied.
+# Uncomplicated Firewall:
+#   https://wiki.archlinux.org/title/Uncomplicated_Firewall
 step_firewall() {
   step "Firewall (UFW)"
+  local -a rules=("${UFW_OUT_RULES[@]}")
+  local -a pacman_files=()
+  local pacman_file
+  while IFS= read -r pacman_file; do
+    [[ -n $pacman_file ]] && pacman_files+=("$pacman_file")
+  done < <(pacman_config_files)
   log "Omarchy uses UFW. Its installer sets the default to deny incoming and allow outgoing, then allows LocalSend and Docker DNS in."
   log "This step changes outgoing only: the default becomes deny."
-  log "Allowed out: 67/udp and 68/udp (DHCP), 53/udp and 53/tcp (DNS), 546/udp and 547/udp (DHCPv6)."
+  log "Always allowed out: DHCP (67,68/udp), DNS (53/udp and 53/tcp), DHCPv6 (546,547/udp), and HTTPS (443/tcp)."
+  log "HTTPS covers pacman mirrors, pkgs.omarchy.org, git and AUR over HTTPS, mise downloads, and GnuPG web key directory lookups. HKP keyserver port 11371, git port 9418, and SSH port 22 are not opened."
+  if [[ ${#pacman_files[@]} -eq 0 ]]; then
+    log "No /etc/pacman.conf was found, so no http:// mirror was seen. Outgoing 80/tcp is not added."
+  elif pacman_configs_use_scheme http "${pacman_files[@]}"; then
+    rules+=('80/tcp|tcp|80|omarchy-child-http')
+    log "An uncommented pacman Server uses http://. Outgoing 80/tcp will be allowed for that mirror and for http package sources."
+  else
+    log "No uncommented pacman Server uses http://. Outgoing 80/tcp is not added."
+  fi
   log "Incoming rules are left as Omarchy set them. Loopback is not given a new rule; UFW's before.rules already accepts it, and this step checks that those lines are still there."
-  log "Established output stays accepted, so a connection that is already open is not cut. New connections to other ports are denied."
-  log "After this, the laptop cannot browse, update, or sync. Run omarchy update before you say yes."
-  log "DHCP and DNS still work, so the machine can join a network and resolve names. It cannot open those names."
-  log "The family DNS filter does not make browsing safe while web ports are denied, because browsing cannot start. It is still set, for the day those ports are allowed."
+  log "Established output stays accepted, so a connection that is already open is not cut."
+  log "A browser can also connect on the web ports this step opens. UFW cannot tell it from pacman. The hosts list and the family DNS still apply to names. Ports used by chat and sync stay closed."
   if ! have_cmd ufw; then
     log "ufw is not installed. Omarchy's installer provides it. This script does not install packages. The firewall was not changed."
     return 0
@@ -1953,7 +2023,7 @@ step_firewall() {
   policy=$(output_policy || true)
   log "Current default outgoing policy: ${policy:-unknown}."
   local spec portproto proto port comment missing=0
-  for spec in "${UFW_OUT_RULES[@]}"; do
+  for spec in "${rules[@]}"; do
     IFS='|' read -r portproto proto port comment <<<"$spec"
     if out_rule_present "$portproto" "$proto" "$port"; then
       log "outgoing $portproto is already allowed"
@@ -1971,7 +2041,7 @@ step_firewall() {
   fi
   if [[ $policy == deny && $missing -eq 0 && $active -eq 0 ]]; then
     if firewall_preflight; then
-      log "The outgoing policy, DHCP and DNS allows, and loopback checks are already in place."
+      log "The outgoing policy, the update allows, and the loopback checks are already in place."
       return 0
     fi
     log "The policy is already deny, but the loopback check failed. No rule was changed."
@@ -1979,18 +2049,17 @@ step_firewall() {
   fi
   if [[ $DRY_RUN -eq 1 ]]; then
     log "Would check loopback and established output in before.rules before changing the policy."
-    log "Would run: ufw allow out for 67/udp 68/udp 53/udp 53/tcp 546/udp 547/udp"
-    log "Would run: ufw default deny outgoing"
+    log "Would run: ufw allow out for the ports listed above, then ufw default deny outgoing"
     [[ $active -ne 0 ]] && log "Would run: ufw --force enable, and systemctl enable ufw"
-    changed "UFW default deny outgoing, allow DHCP and DNS"
-    note_undo "Firewall: ufw default allow outgoing restores Omarchy's outgoing policy. Remove the DHCP and DNS output rules with ufw status numbered and ufw delete N. Incoming rules were not changed."
+    changed "UFW default deny outgoing, allow DHCP, DNS, and package updates"
+    note_undo "Firewall: ufw default allow outgoing restores Omarchy's outgoing policy. Remove the omarchy-child rules with ufw status numbered and ufw delete N. Incoming rules were not changed."
     return 0
   fi
   if ! firewall_preflight; then
     log "Firewall was not changed."
     return 0
   fi
-  if ! ask_yes_no "Block outgoing traffic except DHCP and DNS? The machine will not browse, update, or sync until you undo this."; then
+  if ! ask_yes_no "Deny outgoing traffic except DHCP, DNS, and the package-update ports listed above?"; then
     log "Firewall left unchanged."
     return 0
   fi
@@ -2001,7 +2070,7 @@ step_firewall() {
       note_undo "Firewall file: restore $file from $LAST_BACKUP if a rule edit has to be reverted by hand."
     fi
   done
-  for spec in "${UFW_OUT_RULES[@]}"; do
+  for spec in "${rules[@]}"; do
     IFS='|' read -r portproto proto port comment <<<"$spec"
     if out_rule_present "$portproto" "$proto" "$port"; then
       continue
@@ -2022,8 +2091,8 @@ step_firewall() {
   if have_cmd systemctl; then
     systemctl enable ufw
   fi
-  note_undo "Firewall: ufw default allow outgoing restores Omarchy's outgoing policy. Delete the omarchy-child DHCP and DNS rules with ufw status numbered and ufw delete N. Incoming rules, including LocalSend and Docker DNS, were not changed."
-  log "Outgoing policy is deny except DHCP and DNS. Update and browsing will fail until that is undone."
+  note_undo "Firewall: ufw default allow outgoing restores Omarchy's outgoing policy. Delete the omarchy-child rules, including HTTPS and HTTP, with ufw status numbered and ufw delete N. Incoming rules, including LocalSend and Docker DNS, were not changed."
+  log "Outgoing policy is deny except DHCP, DNS, and the package-update ports. omarchy update and pacman can download. A browser can use those same ports."
 }
 
 step_summary() {
@@ -2097,7 +2166,7 @@ main() {
 
   log ""
   log "==> prepare-child-laptop $(date -Is 2>/dev/null || date) dry_run=$DRY_RUN"
-  log "Update the system before the firewall step. After outgoing traffic is denied, omarchy update cannot download anything."
+  log "The firewall leaves HTTPS open so omarchy update and pacman can download. Other outgoing ports stay closed."
   log "BIOS settings, Secure Boot, bootloader passwords, and package installs are out of scope."
 
   step_pick_user
