@@ -11,14 +11,12 @@
 # Idempotent: each step checks current state before it changes anything.
 # Refuses to run as root. Uses sudo for credential checks and packages.
 #
-# With no --interactive, --steps, or --packages, every step runs in the order
-# below. Credential rotation is first on that run. --interactive asks with
-# gum, then runs the selected steps in that same order. The checklist returns
-# the terminal before any step runs, because passwd and cryptsetup
-# luksChangeKey read /dev/tty. Security questions offer Yes, No, and Skip.
-# --steps names a subset. --packages limits the
-# actions inside step_packages. vlc stays off unless it is named. --dry-run
-# prints the plan and does not change the system.
+# On a terminal, a run with no mode flag asks about each item, one at a time,
+# with Yes, No, and Skip. Credential rotation is first. --yes (or
+# --non-interactive) is the old full run, with no questions. vlc stays off
+# on that run. --dry-run prints and does not change the system. With no
+# terminal and no --yes, a changing run stops instead of hanging. --steps
+# names a subset. --packages limits the actions inside step_packages.
 #
 # Sources for the Omarchy commands are cited next to the steps that call them.
 
@@ -26,19 +24,27 @@ set -euo pipefail
 
 DRY_RUN=0
 INTERACTIVE=0
+# --yes or --non-interactive. The full run, with no questions.
+UNATTENDED=0
 HYPR_RELOAD=0
 HYPR_RELOADED=0
-# full runs every step. interactive and steps run only STEP_SELECTED.
+# full is the unattended run. menu asks per item. steps is a named subset.
 RUN_MODE=full
+# Set when --packages was passed. The menu uses it to decide which packages to offer.
+PACKAGES_SET=0
+# 1 after a menu item has already run. Esc then leaves later items unrun.
+# Choosing No does not set this and does not stop the menu.
+MENU_DID_RUN=0
+TOOLCHAIN_READY=0
 # 0 keeps step_packages on its original path, including the vlc log line.
 # 1 runs only the names in PACKAGE_FILTER, still in PACKAGE_ORDER.
 PACKAGE_SELECT=0
 PACKAGE_FILTER=()
 declare -A STEP_SELECTED=()
-# Set during --interactive after the login and LUKS checks. A plain run
-# never reads it. step_rotate_credentials does its own checks.
+# Set by the menu after the login and LUKS checks. --yes never reads it.
+# step_rotate_credentials does its own checks.
 TEMP_CREDENTIALS_ACTIVE=0
-# Yes, No, or Skip from the latest security question. A plain run never reads it.
+# Yes, No, or Skip from the latest item question. --yes never reads it.
 SECURITY_ANSWER=
 
 # A plain run calls these functions in this order. --steps and --interactive
@@ -109,42 +115,38 @@ usage() {
   local name
   cat <<EOF
 Usage: ./post-install-omarchy-generic.sh [--dry-run]
-       ./post-install-omarchy-generic.sh [--dry-run] --interactive
+       ./post-install-omarchy-generic.sh [--dry-run] --yes
        ./post-install-omarchy-generic.sh [--dry-run] --steps NAME[,NAME...] [--packages NAME[,NAME...]]
        ./post-install-omarchy-generic.sh [--dry-run] --packages NAME[,NAME...]
 
-  --dry-run         Print the actions. Do not change the system.
-  --interactive     Show a gum checklist, confirm it, then run that selection.
-                    gum must already be on PATH. This script does not install it.
-  --steps LIST      Run these steps in the order below. Unknown names are an error.
-  --packages LIST   Inside step_packages, run only these actions, in the order
-                    below. Without this flag the package step is unchanged and
-                    vlc stays off.
+  --dry-run           Print the actions. Do not change the system.
+  --yes               Run every step, with no questions. --non-interactive is the same flag.
+  --interactive       Ask on a terminal. A plain run on a terminal already does this.
+  --steps LIST        Run these steps in the order below. Unknown names are an error.
+  --packages LIST     Inside step_packages, run only these actions, in the order
+                      below. Without this flag the package step is unchanged and
+                      vlc stays off. On a terminal menu, only these packages are offered.
 
-A run with none of --interactive, --steps, or --packages does every step, in
-the order below. Credential rotation is first on that run. --dry-run works
-with the other flags.
+On a terminal, a run with no --yes and no --steps asks about each item, one
+at a time. Credential rotation is first. gum must already be on PATH. This
+script does not install it. With no terminal, a changing run stops and names
+--yes. --dry-run with no terminal prints the full unattended plan.
 
---interactive checks the login password and the LUKS passphrase before the
-checklist. When the temporary password is still active, credential rotation
-stays selected and runs first unless that line is cleared. Clearing it asks
-whether to rotate. Yes rotates and runs first. Skip leaves the temporary
-password and continues. No cancels before any step runs. Yes starts
-highlighted. The checklist and its questions finish and give the terminal
-back before any step runs. passwd and cryptsetup luksChangeKey read
-/dev/tty, and sudo may prompt.
+Yes does that item now. No and Skip both leave that item and continue with
+the next one. Neither one stops the script. Enter accepts the highlighted
+row. Esc cancels, and later items do not run. Items that are already done
+are still shown. The step still checks state before it changes anything.
 
-SECURITY steps are their own lines. They are not folded into another step.
-Claude removal prints the mise tool, the paths, and the claude-desktop
-package, then asks with Yes, No, and Skip. Yes removes Claude. Skip leaves
-it and continues. No cancels before any step runs. Skip starts highlighted.
---steps asks the same way and needs gum for that question. This script does
-not install gum.
+Credential rotation and Claude removal are security items. Rotation starts
+on Yes. Claude removal starts on Skip and lists what it removes before the
+choice. vlc is optional and starts on Skip unless --packages names it.
+Other items start on Yes. --yes does the historical full run, including
+Claude removal, and leaves vlc uninstalled.
 
---interactive cannot be combined with --steps or --packages.
+--yes cannot be combined with --steps or --interactive.
 --packages together with --steps requires step_packages in the step list.
---packages replaces the default package actions for this run. Name every
-action to keep, including the usual ones. vlc is not in that default.
+--packages replaces the default package actions for an unattended run. Name
+every action to keep, including the usual ones. vlc is not in that default.
 
 Steps:
 EOF
@@ -1477,8 +1479,8 @@ step_packages() {
     pkg_drop "${PACKAGES_DROP[@]}"
   fi
 
-  # vlc is optional. Uncomment the next line to install it on a default run.
-  # --packages vlc and the interactive checklist install it without that edit.
+  # vlc is optional. Uncomment the next line to install it on a --yes run.
+  # The terminal menu offers it with Skip highlighted. --packages vlc installs it.
   if [[ ${PACKAGE_SELECT:-0} -eq 0 ]]; then
     # pkg_add vlc
     log "vlc left uninstalled (optional; uncomment pkg_add vlc in step_packages)"
@@ -1622,13 +1624,33 @@ ensure_bar_section() {
   changed "moved $id to section $section"
 }
 
+# One plugin from step_plugins. The menu calls this per item. step_plugins
+# calls all three, in this order, so a --yes run is unchanged.
+run_plugin() {
+  local name=$1
+  case $name in
+    matrix)
+      ensure_plugin "$MATRIX_ID" "$MATRIX_URL" "$MATRIX_SECTION"
+      ensure_bar_section "$MATRIX_ID" "$MATRIX_SECTION"
+      step_matrix_screensaver
+      ;;
+    pulse)
+      ensure_plugin "$PULSE_ID" "$PULSE_URL" "$PULSE_SECTION"
+      ;;
+    plugin-manager)
+      ensure_plugin "$PLUGIN_MANAGER_ID" "$PLUGIN_MANAGER_URL" "$PLUGIN_MANAGER_SECTION"
+      ;;
+    *)
+      die "unknown plugin: $name"
+      ;;
+  esac
+}
+
 step_plugins() {
   step "Omarchy plugins"
-  ensure_plugin "$MATRIX_ID" "$MATRIX_URL" "$MATRIX_SECTION"
-  ensure_bar_section "$MATRIX_ID" "$MATRIX_SECTION"
-  step_matrix_screensaver
-  ensure_plugin "$PULSE_ID" "$PULSE_URL" "$PULSE_SECTION"
-  ensure_plugin "$PLUGIN_MANAGER_ID" "$PLUGIN_MANAGER_URL" "$PLUGIN_MANAGER_SECTION"
+  run_plugin matrix
+  run_plugin pulse
+  run_plugin plugin-manager
 }
 
 step_rawmakase() {
@@ -2219,14 +2241,14 @@ temporary_credentials_still_active() {
 
 require_gum() {
   if ! command -v gum >/dev/null 2>&1; then
-    die "gum is required for --interactive. Omarchy ships gum; install it and run this again. This script does not install gum."
+    die "gum is required to ask about each item. Omarchy ships gum; install it and run this again. This script does not install gum."
   fi
 }
 
 # Yes, No, or Skip. $1 is the header. $2 is the row the cursor starts on.
-# Enter submits that row. Yes runs the security step. Skip leaves it out and
-# continues. No cancels before any step runs. Esc cancels the same way.
-# A pipe cannot answer this: gum reads the terminal.
+# Enter submits that row. Yes runs the item. No and Skip both leave that
+# item and the caller continues. Esc cancels the run. A pipe cannot answer
+# this: gum reads the terminal.
 ask_security_choice() {
   local header=$1
   local highlight=$2
@@ -2249,69 +2271,16 @@ ask_security_choice() {
   rc=$?
   set -e
   if [[ $rc -ne 0 ]]; then
-    die "cancelled. No steps ran."
+    if [[ ${MENU_DID_RUN:-0} -eq 1 ]]; then
+      die "cancelled. Later items were not run."
+    fi
+    die "cancelled. No items ran."
   fi
   chosen=${chosen%$'\r'}
   case $chosen in
     Yes | No | Skip) SECURITY_ANSWER=$chosen ;;
     *) die "unexpected security choice: ${chosen:-empty}" ;;
   esac
-}
-
-# $1 is the question. $2 is "no" to highlight No (press y for Yes).
-# stdin is the terminal, so a pipe cannot answer passwd later or this prompt.
-gum_confirm() {
-  local prompt=$1
-  local stance=${2:-yes}
-  local -a args=(gum confirm)
-  if [[ $stance == no ]]; then
-    args+=(--default=false)
-  fi
-  args+=("$prompt")
-  "${args[@]}" </dev/tty
-}
-
-# Prints the chosen lines on stdout. The menu itself is on stderr.
-gum_choose() {
-  local header=$1
-  local -n _labels=$2
-  local -n _pre=$3
-  local item
-  local -a cmd=(gum choose --no-limit --height "${#_labels[@]}" --header "$header")
-  if [[ ${#_pre[@]} -gt 0 ]]; then
-    for item in "${_pre[@]}"; do
-      cmd+=(--selected "$item")
-    done
-  fi
-  cmd+=("${_labels[@]}")
-  "${cmd[@]}" </dev/tty
-}
-
-choice_names() {
-  local -n _out=$1
-  local text=$2
-  local line name
-  _out=()
-  while IFS= read -r line; do
-    line=${line%$'\r'}
-    [[ -n $line ]] || continue
-    name=${line%% *}
-    _out+=("$name")
-  done <<<"$text"
-}
-
-step_choice_label() {
-  local name=$1
-  local text
-  text="$name - $(step_blurb "$name")"
-  if [[ $name == step_rotate_credentials && $TEMP_CREDENTIALS_ACTIVE -eq 1 ]]; then
-    text="$text Temporary password is still active. Clear this line to be asked whether to rotate."
-  fi
-  printf '%s\n' "$text"
-}
-
-package_choice_label() {
-  printf '%s\n' "$1 - $(package_blurb "$1")"
 }
 
 describe_claude_removal() {
@@ -2338,26 +2307,134 @@ confirm_claude_removal() {
   if [[ $DRY_RUN -eq 1 ]]; then
     log "dry-run: Yes still does not remove anything."
   fi
-  log "Yes removes Claude. Skip leaves it and continues. No cancels before any step runs."
+  log "Yes removes Claude. No and Skip leave it and continue. Esc cancels."
   log "Skip is highlighted. Claude is removed only when you choose Yes."
-  ask_security_choice $'Remove Claude Code and Claude desktop?\nYes removes it. Skip leaves it and continues. No cancels the run.' Skip
+  ask_security_choice $'Remove Claude Code and Claude desktop?\nYes removes it. No and Skip leave it and continue. Esc cancels.' Skip
 }
 
-# Yes keeps the step. Skip drops it and continues. No cancels the run.
-# A full run never calls this.
+# Yes keeps the step. No and Skip drop it and continue.
+# A --yes run never calls this.
 gate_claude_removal() {
   step_chosen step_remove_claude || return 0
   confirm_claude_removal
   case $SECURITY_ANSWER in
     Yes) ;;
-    Skip)
+    No | Skip)
       unset 'STEP_SELECTED[step_remove_claude]'
       log "Skipped Claude removal."
       ;;
-    No)
-      die "cancelled. Claude removal was declined. No steps ran."
+  esac
+}
+
+have_terminal() {
+  # The /dev/tty node stays mode 0666 when this process has no controlling
+  # terminal, so -r is not enough. Opening it fails in that case.
+  ( : <>/dev/tty ) 2>/dev/null
+}
+
+# --packages limits which package rows the menu offers. With no flag, every
+# package is offered, and vlc starts on Skip.
+menu_offers_package() {
+  local name=$1
+  if [[ ${PACKAGES_SET:-0} -eq 0 ]]; then
+    return 0
+  fi
+  if [[ $PACKAGE_SELECT -eq 0 ]]; then
+    [[ $name != vlc ]]
+    return
+  fi
+  package_wanted "$name"
+}
+
+item_highlight() {
+  local kind=$1
+  local name=$2
+  if [[ $kind == step && $name == step_remove_claude ]]; then
+    printf '%s\n' Skip
+    return
+  fi
+  if [[ $kind == package && $name == vlc && ${PACKAGES_SET:-0} -eq 0 ]]; then
+    printf '%s\n' Skip
+    return
+  fi
+  printf '%s\n' Yes
+}
+
+plugin_blurb() {
+  case $1 in
+    matrix) printf '%s\n' "Matrix Screens in the tray, with the screensaver on." ;;
+    pulse) printf '%s\n' "Pulse on the left of the bar." ;;
+    plugin-manager) printf '%s\n' "Omarchy Plugin Manager on the right of the bar." ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
+item_title() {
+  local kind=$1
+  local name=$2
+  case $kind in
+    step) printf '%s\n' "$name - $(step_blurb "$name")" ;;
+    package) printf '%s\n' "$name - $(package_blurb "$name")" ;;
+    plugin) printf '%s\n' "$name - $(plugin_blurb "$name")" ;;
+    *) die "unknown menu kind: $kind" ;;
+  esac
+}
+
+note_item_state() {
+  local kind=$1
+  local name=$2
+  local id
+  case $kind in
+    package)
+      if ! command -v pacman >/dev/null 2>&1; then
+        log "$name: pacman is not on PATH. Choosing Yes still runs the package check."
+        return
+      fi
+      if [[ $name == obsidian ]]; then
+        if pkg_installed obsidian; then
+          log "obsidian is installed. Choosing Yes removes it."
+        else
+          log "obsidian is not installed. Choosing Yes still checks."
+        fi
+        return
+      fi
+      if pkg_installed "$name"; then
+        log "$name is already installed. Choosing Yes still runs the install check."
+      else
+        log "$name is not installed."
+      fi
+      ;;
+    plugin)
+      case $name in
+        matrix) id=$MATRIX_ID ;;
+        pulse) id=$PULSE_ID ;;
+        plugin-manager) id=$PLUGIN_MANAGER_ID ;;
+        *) id=$name ;;
+      esac
+      if plugin_installed "$id"; then
+        log "$name is already installed. Choosing Yes still checks it."
+      else
+        log "$name is not installed."
+      fi
+      ;;
+    step)
+      log "$name checks current state before it changes anything."
       ;;
   esac
+}
+
+menu_item_needs_toolchain() {
+  local kind=$1
+  local name=$2
+  case $kind in
+    package | plugin) return 0 ;;
+    step)
+      case $name in
+        step_update | step_rawmakase) return 0 ;;
+      esac
+      ;;
+  esac
+  return 1
 }
 
 selection_nonempty() {
@@ -2368,8 +2445,7 @@ selection_nonempty() {
   return 1
 }
 
-# The plain run requires these before every step after credential rotation.
-# A subset requires them only when a selected step calls them.
+# A --steps run requires these only when a selected step calls them.
 selection_needs_toolchain() {
   local name
   for name in step_update step_packages step_plugins step_rawmakase; do
@@ -2391,7 +2467,7 @@ run_selected_steps() {
   if ! selection_nonempty; then
     die "no steps selected. Nothing ran."
   fi
-  # Same slot as a plain run: credentials first, then the tool check, then
+  # Same slot as a --yes run: credentials first, then the tool check, then
   # the rest. Unselected steps are skipped. Nothing here reorders the rest.
   if step_chosen step_rotate_credentials; then
     step_rotate_credentials
@@ -2409,129 +2485,123 @@ run_selected_steps() {
   done
 }
 
-ask_gum_choice() {
-  local header=$1
-  local labels_name=$2
-  local pre_name=$3
-  local chosen rc
-  # gum's menu exits non-zero on Esc. Capture that here. A die inside the
-  # command substitution would only leave the subshell.
-  set +e
-  chosen=$(gum_choose "$header" "$labels_name" "$pre_name")
-  rc=$?
-  set -e
-  if [[ $rc -ne 0 ]]; then
-    die "cancelled. No steps ran."
-  fi
-  printf '%s\n' "$chosen"
+ensure_toolchain_once() {
+  [[ $TOOLCHAIN_READY -eq 1 ]] && return 0
+  require_playbook_toolchain
+  TOOLCHAIN_READY=1
 }
 
-interactive_select() {
-  local header label name chosen
-  local -a labels=() pre=() picked=()
-  require_gum
-  if [[ ! -r /dev/tty ]]; then
-    die "--interactive needs a terminal so the checklist can finish before any step runs"
+run_one_package() {
+  local name=$1
+  local saved_select=$PACKAGE_SELECT
+  local -a saved_filter=()
+  if [[ ${#PACKAGE_FILTER[@]} -gt 0 ]]; then
+    saved_filter=("${PACKAGE_FILTER[@]}")
   fi
+  PACKAGE_SELECT=1
+  PACKAGE_FILTER=("$name")
+  step_packages
+  PACKAGE_SELECT=$saved_select
+  PACKAGE_FILTER=()
+  if [[ ${#saved_filter[@]} -gt 0 ]]; then
+    PACKAGE_FILTER=("${saved_filter[@]}")
+  fi
+}
+
+run_menu_item() {
+  local kind=$1
+  local name=$2
+  if menu_item_needs_toolchain "$kind" "$name"; then
+    ensure_toolchain_once
+  fi
+  case $kind in
+    step) "$name" ;;
+    package) run_one_package "$name" ;;
+    plugin)
+      case $name in
+        matrix) step "Matrix Screens" ;;
+        pulse) step "Pulse" ;;
+        plugin-manager) step "Omarchy Plugin Manager" ;;
+      esac
+      run_plugin "$name"
+      ;;
+    *) die "unknown menu kind: $kind" ;;
+  esac
+}
+
+# One question per item, in script order. Packages and plugins are separate
+# rows. Yes runs the item now. No and Skip leave it and continue. Esc stops
+# before later items. Credential rotation is the first row.
+run_item_menu() {
+  local spec kind name title highlight header
+  local -a specs=()
+  require_gum
+  if ! have_terminal; then
+    die "a terminal is required to ask about each item. Re-run with --yes for the full unattended run."
+  fi
+  log "Each item asks Yes, No, or Skip."
+  log "Yes does that item. No and Skip leave it and continue. Esc cancels."
   log "Checking whether the temporary password is still the login password or a LUKS passphrase."
   if temporary_credentials_still_active; then
     TEMP_CREDENTIALS_ACTIVE=1
-    log "The temporary password is still active."
+    log "The temporary password is still active. Credential rotation is first. Yes is highlighted."
   else
     TEMP_CREDENTIALS_ACTIVE=0
     log "The temporary password is not the login password or a LUKS passphrase."
+    log "Credential rotation is still first. It checks again and locks root when needed."
   fi
 
-  header=$'Steps run in the script order. x or space toggles a line. Enter accepts.\nSECURITY lines stay out of the run unless that line stays selected.'
-  if [[ $TEMP_CREDENTIALS_ACTIVE -eq 1 ]]; then
-    header+=$'\nThe temporary password is still active. Clear the first line to be asked whether to rotate. Yes is highlighted there.'
-  fi
-  labels=()
-  pre=()
-  for name in "${STEP_ORDER[@]}"; do
-    label=$(step_choice_label "$name")
-    labels+=("$label")
-    pre+=("$label")
-  done
-  chosen=$(ask_gum_choice "$header" labels pre)
-  choice_names picked "$chosen"
-  if [[ ${#picked[@]} -eq 0 ]]; then
-    die "no steps selected. Nothing ran."
-  fi
-  select_named_steps "${picked[@]}"
-
-  if step_chosen step_packages; then
-    header=$'Package actions run in this order. x or space toggles a line. Enter accepts.\nvlc is off unless you select it. ladybird-bin logs a warning on failure and the run continues.'
-    labels=()
-    pre=()
-    for name in "${PACKAGE_ORDER[@]}"; do
-      label=$(package_choice_label "$name")
-      labels+=("$label")
-      if [[ $name != vlc ]]; then
-        pre+=("$label")
-      fi
-    done
-    chosen=$(ask_gum_choice "$header" labels pre)
-    choice_names picked "$chosen"
-    if [[ ${#picked[@]} -eq 0 ]]; then
-      PACKAGE_SELECT=1
-      PACKAGE_FILTER=()
-    else
-      select_named_packages "${picked[@]}"
+  specs+=(step:step_rotate_credentials)
+  specs+=(step:step_update)
+  specs+=(step:step_agents_nostarters)
+  for name in "${PACKAGE_ORDER[@]}"; do
+    if menu_offers_package "$name"; then
+      specs+=("package:$name")
     fi
-  fi
+  done
+  specs+=(step:step_remove_claude)
+  specs+=(step:step_mpv)
+  specs+=(step:step_default_apps)
+  specs+=(plugin:matrix)
+  specs+=(plugin:pulse)
+  specs+=(plugin:plugin-manager)
+  specs+=(step:step_rawmakase)
+  specs+=(step:step_bindings)
+  specs+=(step:step_tailscale_operator)
+  specs+=(step:step_summary)
 
-  # Clearing rotation while the temporary password is active asks. Yes is
-  # highlighted, so Enter rotates. Skip is the only way to leave it out.
-  if [[ $TEMP_CREDENTIALS_ACTIVE -eq 1 ]] && ! step_chosen step_rotate_credentials; then
-    log "The temporary password is still active, and credential rotation was cleared."
-    log "Yes rotates the credentials and runs first. Skip leaves the temporary password and continues. No cancels before any step runs."
-    log "Yes is highlighted. Rotation is left out only when you choose Skip."
-    ask_security_choice $'Rotate the temporary credentials?\nYes rotates them and runs first. Skip leaves the temporary password and continues. No cancels the run.' Yes
+  for spec in "${specs[@]}"; do
+    kind=${spec%%:*}
+    name=${spec#*:}
+    note_item_state "$kind" "$name"
+    title=$(item_title "$kind" "$name")
+    highlight=$(item_highlight "$kind" "$name")
+    header="${title}"$'\n'"Yes does this item. No and Skip leave it and continue. Esc cancels."
+    if [[ $kind == step && $name == step_rotate_credentials && $TEMP_CREDENTIALS_ACTIVE -eq 1 ]]; then
+      header+=$'\n'"The temporary password is still active. Yes rotates it."
+    fi
+    if [[ $kind == step && $name == step_remove_claude ]]; then
+      describe_claude_removal
+      if [[ $DRY_RUN -eq 1 ]]; then
+        log "dry-run: Yes still does not remove anything."
+      fi
+      header+=$'\n'"Skip is highlighted. Claude is removed only when you choose Yes."
+    fi
+    ask_security_choice "$header" "$highlight"
     case $SECURITY_ANSWER in
       Yes)
-        STEP_SELECTED[step_rotate_credentials]=1
-        log "Credential rotation stays selected and runs first."
+        run_menu_item "$kind" "$name"
+        MENU_DID_RUN=1
         ;;
-      Skip)
-        log "Credential rotation skipped by choice. The temporary password stays in place."
-        ;;
-      No)
-        die "cancelled. Credential rotation was declined. No steps ran."
+      No | Skip)
+        log "Left out $name."
+        if [[ $kind == step && $name == step_rotate_credentials && $TEMP_CREDENTIALS_ACTIVE -eq 1 ]]; then
+          log "Credential rotation was not chosen. The temporary password stays in place."
+        fi
         ;;
     esac
-  fi
-
-  gate_claude_removal
-  if ! selection_nonempty; then
-    die "no steps selected. Nothing ran."
-  fi
-
-  log "Selection, in run order:"
-  for name in "${STEP_ORDER[@]}"; do
-    step_chosen "$name" || continue
-    if step_is_security "$name"; then
-      log "  SECURITY $name"
-    else
-      log "  $name"
-    fi
   done
-  if step_chosen step_packages; then
-    if [[ $PACKAGE_SELECT -eq 0 ]]; then
-      log "Package actions: the default set. vlc stays off."
-    elif [[ ${#PACKAGE_FILTER[@]} -eq 0 ]]; then
-      log "Package actions: none."
-    else
-      log "Package actions:"
-      for name in "${PACKAGE_ORDER[@]}"; do
-        package_wanted "$name" && log "  $name"
-      done
-    fi
-  fi
-  if ! gum_confirm "Run this selection?"; then
-    die "cancelled. No steps ran."
-  fi
-  log "Checklist finished. Starting the selected steps."
+  log "Menu finished."
 }
 
 parse_args() {
@@ -2542,6 +2612,10 @@ parse_args() {
     case $1 in
       --dry-run)
         DRY_RUN=1
+        shift
+        ;;
+      --yes | --non-interactive)
+        UNATTENDED=1
         shift
         ;;
       --interactive)
@@ -2585,18 +2659,32 @@ parse_args() {
     esac
   done
 
+  if [[ $packages_set -eq 1 ]]; then
+    PACKAGES_SET=1
+  fi
+  if [[ $UNATTENDED -eq 1 && $INTERACTIVE -eq 1 ]]; then
+    die "--yes and --interactive cannot be used together"
+  fi
+  if [[ $UNATTENDED -eq 1 && $steps_set -eq 1 ]]; then
+    die "--yes and --steps cannot be used together"
+  fi
   if [[ $INTERACTIVE -eq 1 && $steps_set -eq 1 ]]; then
     die "--interactive and --steps cannot be used together"
   fi
-  if [[ $INTERACTIVE -eq 1 && $packages_set -eq 1 ]]; then
-    die "--interactive and --packages cannot be used together. Pick package actions in the checklist."
-  fi
-  if [[ $INTERACTIVE -eq 1 ]]; then
-    RUN_MODE=interactive
-  elif [[ $steps_set -eq 1 ]]; then
+  if [[ $steps_set -eq 1 ]]; then
     RUN_MODE=steps
     parse_csv "$steps_raw" steps step_names
     select_named_steps "${step_names[@]}"
+  elif [[ $UNATTENDED -eq 1 ]]; then
+    RUN_MODE=full
+  elif have_terminal; then
+    RUN_MODE=menu
+  elif [[ $INTERACTIVE -eq 1 ]]; then
+    die "--interactive needs a terminal. Re-run with --yes for the full unattended run."
+  elif [[ $DRY_RUN -eq 1 ]]; then
+    RUN_MODE=full
+  else
+    die "a terminal is required to ask about each item. Re-run with --yes for the full unattended run, or with --dry-run to print that run."
   fi
   if [[ $packages_set -eq 1 ]]; then
     parse_csv "$packages_raw" packages package_names
@@ -2645,13 +2733,13 @@ main() {
   fi
 
   log "mode=$RUN_MODE"
-  if [[ $RUN_MODE == interactive ]]; then
-    interactive_select
-  else
-    gate_claude_removal
-    if ! selection_nonempty; then
-      die "no steps selected. Nothing ran."
-    fi
+  if [[ $RUN_MODE == menu ]]; then
+    run_item_menu
+    return
+  fi
+  gate_claude_removal
+  if ! selection_nonempty; then
+    die "no steps selected. Nothing ran."
   fi
   run_selected_steps
 }
