@@ -109,6 +109,8 @@ Git name and email are not part of the install. After first login: `omarchy setu
 | Dell XPS 17 9720 | [`post-install-dell-xps-17-9720.sh`](post-install-dell-xps-17-9720.sh) |
 | Dell Latitude 5540 | [`post-install-dell-latitude-5540.sh`](post-install-dell-latitude-5540.sh) |
 
+[`prepare-child-laptop.sh`](prepare-child-laptop.sh) is separate. It prepares a laptop for a child. See [Child laptop](#child-laptop).
+
 Use `post-install-omarchy-generic.sh` for any other Omarchy system, and when you want only the shared steps. Run it as the login user, not as root:
 
 ```bash
@@ -228,6 +230,33 @@ The step runs only when `tailscale` is on `PATH` and `tailscale status --json` r
 
 Printable 3×5 index cards and an Anki deck for every binding, including the two Grok overrides above, are in [flashcards/README.md](flashcards/README.md). They were generated from the Omarchy 4.5.0-3 Hyprland Lua files in `flashcards/source/`. Anki is installed by post-install.sh, or run `sudo pacman -S anki`.
 
+## Child laptop
+
+[`prepare-child-laptop.sh`](prepare-child-laptop.sh) prepares an Omarchy laptop for a child. It is not a post-install script. It does not change BIOS settings, Secure Boot, a bootloader password, or which packages are installed.
+
+It has to run as root. Started by a normal user, it says so and runs itself again with sudo. `--dry-run` prints the plan, asks nothing, and changes nothing.
+
+```bash
+./prepare-child-laptop.sh --dry-run
+./prepare-child-laptop.sh
+```
+
+Run `omarchy update` before a real run. The firewall step denies outgoing traffic other than DHCP and DNS, so browsing, updates, and sync stop after that.
+
+The script asks before each change. It lists the regular accounts (uid 1000–65533) and asks which one is the child. It does not assume a name.
+
+1. **Root password.** `passwd root` prompts twice and does not echo. The script never reads the password and does not store it. `passwd -S` state `P` means the account can log in. Post-install locks root with `passwd -l root`. This step unlocks it by setting a password. Do not run post-install again afterwards: that locks root, and the child no longer has sudo.
+
+2. **Sudo.** Removes the child from the `wheel` group, and from any other group named in a sudoers grant other than the account's primary group. It also removes that account from direct grants in `/etc/sudoers` and `/etc/sudoers.d`, including files pulled in with `#include`, `#includedir`, `@include`, or `@includedir`. A line that names several users loses only the child. `visudo -c` has to accept the result, or the files are restored from the backup just written. Before any of that, the script asks you to log in as root on a text console (`Ctrl+Alt+F3`, then `Ctrl+Alt+F1` or `Ctrl+Alt+F2` to come back) and type `ROOT LOGIN WORKS`. SSH does not count. It refuses when root has no usable password and no other account can sudo, because that is the last admin path.
+
+3. **Hosts.** `/etc/hosts` is the local name table, consulted before DNS. The step asks, then downloads [StevenBlack's fakenews-gambling-porn-social list](https://raw.githubusercontent.com/StevenBlack/hosts/master/alternates/fakenews-gambling-porn-social/hosts) over HTTPS. That file is kept only when its title line names that variant and it contains `0.0.0.0` block lines. A failed download, or a file that is not that list, leaves `/etc/hosts` unchanged. The SHA256 of the download is written into the file, and a later run that gets the same bytes does not rewrite it. StevenBlack's own header stays inside the marker. Existing localhost and hostname lines, and other addresses that are not block entries, stay above the marker. The file is backed up first. A name looked up over IPv6 is not covered by an `0.0.0.0` line. The download needs HTTPS, so it runs before the firewall step.
+
+4. **DNS.** Cloudflare for Families blocks malware, phishing, and adult content: `1.1.1.3`, `1.0.0.3`, `2606:4700:4700::1113`, and `2606:4700:4700::1003`. These are not `1.1.1.1`, which is Cloudflare's unfiltered resolver. Omarchy's `omarchy-dns` writes `/etc/NetworkManager/conf.d/20-omarchy-dns.conf`, the Wi-Fi and Ethernet connection DNS, and `/etc/systemd/resolved.conf`. This script checks NetworkManager, systemd-resolved, and systemd-networkd, and writes the family resolvers where that manager will keep them. systemd-resolved gets `/etc/systemd/resolved.conf.d/omarchy-child-dns.conf`, with `DNSOverTLS=no`, because DNS over TLS uses port 853 and the firewall allows port 53. Changed files are backed up. `omarchy dns Cloudflare` puts unfiltered `1.1.1.1` back; run this script again after that. The filter only affects lookups. With web ports denied, a browser still cannot connect. The resolvers are set so the filter is already there if those ports are opened later.
+
+5. **Firewall.** Omarchy's `install/config/firewall.sh` sets UFW to deny incoming and allow outgoing, and allows LocalSend and Docker DNS in. This step changes outgoing only: the default becomes deny, and outgoing `67,68/udp` (DHCP), `53/udp` and `53/tcp` (DNS), and `546,547/udp` (DHCPv6) are allowed. Incoming rules are left as they are. It checks that `/etc/ufw/before.rules` (and `before6.rules` when `IPV6=yes`) still accepts loopback output and established output, and it refuses the policy change when those lines are missing. It does not install UFW.
+
+The summary lists what changed and the command that undoes each change. A later run skips a step that is already done. The log is `$HOME/.local/state/omarchy-playbook/prepare-child-laptop.log` for the root account that ran it.
+
 ## Sources
 
 - [Omarchy manual](https://omarchy.org/manual/), including [Unattended installs](https://omarchy.org/manual/unattended-installs/)
@@ -245,3 +274,5 @@ Printable 3×5 index cards and an Anki deck for every binding, including the two
 - [Ladybird](https://ladybird.org): pre-alpha web browser. The Omarchy package repository ships `ladybird-bin` (a repack of the upstream Linux build). `omarchy pkg add ladybird-bin` installs it. A failure is logged and the playbook continues. The scripts do not set it as the default browser.
 - [omacom/omarchy](https://github.com/omacom/omarchy) `bin/omarchy-tailscale-receive`: on a failed `tailscale file get`, the receiver sleeps 10 seconds and retries. `bin/omarchy-install-service-tailscale` runs `sudo tailscale set --operator="$USER"`.
 - [Tailscale CLI](https://tailscale.com/docs/reference/tailscale-cli): `tailscale set --operator` grants one local user access to the daemon, including Taildrop file commands. `tailscale status --json` field `BackendState` is `Running` or `Starting` when the node is up. `tailscale get operator` and `tailscale debug prefs` (`OperatorUser`) show the current operator.
+- [omacom/omarchy](https://github.com/omacom/omarchy) `bin/omarchy-dns`: writes `/etc/NetworkManager/conf.d/20-omarchy-dns.conf`, per-connection `ipv4.dns` and `ipv6.dns`, and `/etc/systemd/resolved.conf`. `install/config/firewall.sh` sets UFW to deny incoming and allow outgoing.
+- [Cloudflare for Families](https://developers.cloudflare.com/1.1.1.1/setup/): `1.1.1.3` and `1.0.0.3`, IPv6 `2606:4700:4700::1113` and `2606:4700:4700::1003`, block malware and adult content. `1.1.1.1` does not.
