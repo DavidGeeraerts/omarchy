@@ -15,6 +15,8 @@
 #   bin/omarchy-dns writes /etc/NetworkManager/conf.d/20-omarchy-dns.conf,
 #   per-connection ipv4.dns and ipv6.dns, and /etc/systemd/resolved.conf.
 #   install/config/firewall.sh sets UFW to deny incoming and allow outgoing.
+# Uncomplicated Firewall:
+#   https://wiki.archlinux.org/title/Uncomplicated_Firewall
 # Cloudflare for Families (malware, phishing, and adult content):
 #   1.1.1.3  1.0.0.3  2606:4700:4700::1113  2606:4700:4700::1003
 #   https://developers.cloudflare.com/1.1.1.1/setup/#1.1.1.1-for-families
@@ -1988,6 +1990,8 @@ firewall_preflight() {
 #   SSH (22) stay closed. A PKGBUILD that is not http(s) will fail.
 #   UFW cannot tell pacman from a browser on 80 or 443. The hosts list and
 #   Cloudflare for Families still apply to names. Other ports stay denied.
+# Uncomplicated Firewall:
+#   https://wiki.archlinux.org/title/Uncomplicated_Firewall
 step_firewall() {
   step "Firewall (UFW)"
   local -a rules=("${UFW_OUT_RULES[@]}")
