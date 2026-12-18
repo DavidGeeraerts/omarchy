@@ -16,6 +16,10 @@
 #   bin/omarchy-dns writes /etc/NetworkManager/conf.d/20-omarchy-dns.conf,
 #   per-connection ipv4.dns and ipv6.dns, and /etc/systemd/resolved.conf.
 #   install/config/firewall.sh sets UFW to deny incoming and allow outgoing.
+#   manual/36-networking.md: NetworkManager, the panel, nmtui, omarchy network wifi.
+#   bin/omarchy-network-wifi and shell/plugins/panels/network/Panel.qml call nmcli.
+#   install/hardware/network.sh disables iwd and systemd-networkd.
+#   NetworkManager allows uid 0 without consulting polkit.
 # Uncomplicated Firewall:
 #   https://wiki.archlinux.org/title/Uncomplicated_Firewall
 # Cloudflare for Families (malware, phishing, and adult content):
@@ -45,6 +49,11 @@ FAMILY_IPV6='2606:4700:4700::1113 2606:4700:4700::1003'
 NM_DNS_CONF=/etc/NetworkManager/conf.d/20-omarchy-dns.conf
 RESOLVED_DROPIN=/etc/systemd/resolved.conf.d/omarchy-child-dns.conf
 RESOLV_CONF=/etc/resolv.conf
+# 00- sorts first among local polkit rules. 72- runs after systemd's
+# 70-uaccess.rules and before 73-seat-late.rules, which grants the tag.
+WIFI_POLKIT_RULE=/etc/polkit-1/rules.d/00-omarchy-child-wifi.rules
+WIFI_UDEV_RULE=/etc/udev/rules.d/72-omarchy-child-rfkill.rules
+WIFI_IWD_POLICY=/etc/dbus-1/system.d/omarchy-child-iwd.conf
 
 # Outgoing allows. DHCP and DNS, plus the ports omarchy update and pacman use.
 # 443/tcp is always included. 80/tcp is added in the firewall step only when an
@@ -95,6 +104,10 @@ Steps:
   6. UFW: default outgoing deny. Allow DHCP, DNS, HTTPS, and HTTP when
      a pacman mirror uses it. Leave loopback. Keyserver, git, and SSH
      ports stay closed.
+  7. Wi-Fi: that account cannot connect, switch, or disconnect. An
+     existing connection stays up. Only root can connect or disconnect.
+     Manual Ethernet changes from that account are blocked too, because
+     NetworkManager uses one permission for both. A cable still connects.
 
 Does not change BIOS settings, Secure Boot, or the bootloader, and does
 not install packages. The agent step removes agent packages that are
@@ -1330,6 +1343,343 @@ fetch_stevenblack_hosts() {
   fi
   HOSTS_STAMP="# omarchy-child-laptop stevenblack ${HOSTS_FETCH_SHA256}"
   log "Download SHA256 is ${HOSTS_FETCH_SHA256}"
+}
+
+# --- Wi-Fi -------------------------------------------------------------------
+# Omarchy (branch quattro) uses NetworkManager. The panel, nmtui, and
+# bin/omarchy-network-wifi all call nmcli. iwd is disabled by
+# install/hardware/network.sh. impala is not shipped.
+# NetworkManager allows uid 0 without consulting polkit, and it does not tell
+# polkit whether the device is Wi-Fi or Ethernet. Connect and disconnect are
+# both org.freedesktop.NetworkManager.network-control.
+# systemd's 70-uaccess.rules tags /dev/rfkill, and 73-seat-late.rules grants
+# the logged-in account write access. rfkill block wifi drops the radio
+# without asking NetworkManager. The udev rule is named 72- so it removes
+# that tag before the grant.
+
+file_has_text() {
+  local file=$1 expected=$2
+  local current
+  [[ -f $file ]] || return 1
+  current=$(cat -- "$file")
+  [[ $current == "$expected" ]]
+}
+
+write_priv_file() {
+  local dest=$1 mode=$2
+  local dir tmp
+  dir=$(dirname -- "$dest")
+  install -d -m 0755 -- "$dir"
+  tmp=$(mktemp "$dir/.omarchy-child.XXXXXX")
+  if ! cat >"$tmp"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  chmod "$mode" -- "$tmp"
+  if have_cmd chown; then
+    chown root:root -- "$tmp"
+  fi
+  if ! mv -f -- "$tmp" "$dest"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+}
+
+wifi_polkit_text() {
+  local user=$1
+  cat <<EOF
+// prepare-child-laptop.sh
+// ${user} cannot connect, switch, or disconnect Wi-Fi.
+// NetworkManager allows uid 0 without consulting polkit, so root still can.
+// This returns NO, so the desktop prompt cannot ask for the root password.
+// network-control is also what a manual Ethernet change uses. NetworkManager
+// does not say which kind of device it is. An already-up connection is untouched.
+// Undo: delete this file. polkit reads the directory on its own.
+polkit.addRule(function(action, subject) {
+    if (!subject || subject.user !== "${user}") {
+        return;
+    }
+    var id = action.id;
+    if (id === "org.freedesktop.NetworkManager.network-control" ||
+        id === "org.freedesktop.NetworkManager.enable-disable-wifi" ||
+        id === "org.freedesktop.NetworkManager.enable-disable-network" ||
+        id === "org.freedesktop.NetworkManager.settings.modify.own" ||
+        id === "org.freedesktop.NetworkManager.settings.modify.system" ||
+        id === "org.freedesktop.NetworkManager.wifi.share.open" ||
+        id === "org.freedesktop.NetworkManager.wifi.share.protected" ||
+        id === "org.freedesktop.NetworkManager.checkpoint-rollback") {
+        return polkit.Result.NO;
+    }
+});
+EOF
+}
+
+wifi_udev_text() {
+  cat <<'EOF'
+# prepare-child-laptop.sh
+# systemd tags /dev/rfkill with uaccess, and 73-seat-late.rules grants it to
+# the logged-in account. rfkill block wifi drops the radio without NetworkManager.
+# This file is named 72- so the tag is gone before that grant. The node is root-only.
+# Bluetooth power uses the same node.
+# Undo: delete this file, then:
+#   udevadm control --reload && udevadm trigger --sysname-match=rfkill
+# Log in again if the account can still open /dev/rfkill.
+ACTION!="remove", KERNEL=="rfkill", SUBSYSTEM=="misc", MODE="0600", GROUP="root", TAG-="uaccess"
+EOF
+}
+
+wifi_iwd_text() {
+  local user=$1
+  cat <<EOF
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <!-- prepare-child-laptop.sh
+       Denies ${user} the iwd bus name. A user rule overrides the wheel and
+       netdev allows shipped with iwd. Root is not denied. iwd is not stopped.
+       Undo: delete this file and run systemctl reload dbus -->
+  <policy user="${user}">
+    <deny send_destination="net.connman.iwd"/>
+  </policy>
+</busconfig>
+EOF
+}
+
+wifi_sudo_note() {
+  local listed
+  if ! have_cmd sudo; then
+    return 0
+  fi
+  listed=$(sudo -n -l -U "$CHILD_USER" 2>&1 || true)
+  if [[ $listed == *"not allowed"* || $listed == *"may not run sudo"* ]]; then
+    log "$CHILD_USER cannot run sudo, so sudo nmcli is not a way around this."
+    return 0
+  fi
+  if [[ $listed == *"may run"* ]]; then
+    log "WARNING: $CHILD_USER can still run sudo. sudo is root, and NetworkManager allows root to connect and disconnect Wi-Fi. The sudo step removes that path."
+  fi
+}
+
+wifi_warn_control_sockets() {
+  local sock mode group other gdigit
+  for sock in /run/wpa_supplicant/* /var/run/wpa_supplicant/*; do
+    [[ -S $sock ]] || continue
+    mode=$(stat -c %a -- "$sock" 2>/dev/null || true)
+    group=$(stat -c %G -- "$sock" 2>/dev/null || true)
+    other=${mode: -1}
+    if [[ $other == 2 || $other == 3 || $other == 6 || $other == 7 ]]; then
+      log "WARNING: $sock is writable by every account. wpa_cli could disconnect Wi-Fi without NetworkManager. This step leaves the socket alone."
+      continue
+    fi
+    gdigit=${mode: -2:1}
+    if [[ -n $group && ( $gdigit == 2 || $gdigit == 3 || $gdigit == 6 || $gdigit == 7 ) ]] && user_in_group "$CHILD_USER" "$group"; then
+      log "WARNING: $CHILD_USER is in group $group and $sock is group-writable. wpa_cli could bypass NetworkManager. This step leaves the socket alone."
+    fi
+  done
+}
+
+wifi_warn_later_rfkill_rules() {
+  local rule base seen first
+  seen=" "
+  for rule in /usr/lib/udev/rules.d/* /lib/udev/rules.d/* /etc/udev/rules.d/*; do
+    [[ -f $rule ]] || continue
+    base=$(basename -- "$rule")
+    [[ $base == 72-omarchy-child-rfkill.rules ]] && continue
+    [[ $seen == *" $base "* ]] && continue
+    seen+=" $base "
+    grep -q rfkill "$rule" || continue
+    grep -q uaccess "$rule" || continue
+    first=$(printf '%s\n%s\n' "$base" "72-omarchy-child-rfkill.rules" | LC_ALL=C sort | awk 'NR == 1 { print; exit }')
+    if [[ $first == 72-omarchy-child-rfkill.rules ]]; then
+      log "WARNING: $rule mentions rfkill and uaccess and is ordered after $WIFI_UDEV_RULE. A logged-in account may still be able to block the radio."
+    fi
+  done
+}
+
+wifi_reload_udev() {
+  if ! have_cmd udevadm; then
+    log "WARNING: udevadm is not available. $WIFI_UDEV_RULE applies when udev next loads rules."
+    return 0
+  fi
+  if ! udevadm control --reload; then
+    log "WARNING: udevadm control --reload failed. $WIFI_UDEV_RULE is on disk."
+    return 0
+  fi
+  if ! udevadm trigger --sysname-match=rfkill; then
+    log "WARNING: udevadm trigger failed. Log in again, or run: udevadm trigger --sysname-match=rfkill"
+  fi
+}
+
+wifi_reload_dbus() {
+  if ! have_cmd systemctl; then
+    log "WARNING: systemctl is not available. $WIFI_IWD_POLICY applies when dbus next starts."
+    return 0
+  fi
+  if ! systemctl reload dbus; then
+    log "WARNING: systemctl reload dbus failed. $WIFI_IWD_POLICY applies when dbus next starts. The bus was not restarted."
+  fi
+}
+
+step_wifi() {
+  step "Wi-Fi (root only)"
+  log "Omarchy uses NetworkManager. The network panel (Super+Ctrl+N), nmtui, and omarchy network wifi call nmcli."
+  log "install/hardware/network.sh disables iwd. impala is not part of Omarchy. iwctl talks to iwd."
+  log "An active session may connect and disconnect. Root (uid 0) is allowed without polkit, and this step does not change that."
+  log "The polkit rule returns no for the child, so the desktop prompt cannot ask for the root password. su and a root login still work."
+  log "Scanning stays allowed. Connecting, switching, disconnecting, turning the Wi-Fi radio off, and turning all networking off do not."
+  log "A Wi-Fi connection that is already up is left up. This step does not change the radio or any saved network. NetworkManager can still autoconnect a saved network by itself."
+  log "Connect and disconnect are one NetworkManager permission for every device. The child also cannot connect or disconnect Ethernet by hand. Plugging in a cable still works, because NetworkManager does that as root. An Ethernet link that is already up stays up."
+  log "rfkill block wifi drops the radio without NetworkManager. systemd gives /dev/rfkill to the logged-in account. This step makes that node root-only. The Bluetooth power switch uses the same node, so that switch stops working for the child. Root can still use it."
+  log "There is no separate airplane-mode control in the Omarchy panel. The panel's Wi-Fi switch is nmcli radio wifi off. nmcli networking off and rfkill are the other ways to drop the link."
+
+  if [[ $DRY_RUN -eq 1 && -z $CHILD_USER ]]; then
+    log "A real run writes these files for the account you pick:"
+    log "  $WIFI_POLKIT_RULE"
+    log "  $WIFI_UDEV_RULE"
+    log "  $WIFI_IWD_POLICY"
+    log "It removes that account from the rfkill and netdev groups when it is a member."
+    log "It does not turn the radio off, disconnect, or edit a saved network."
+    changed "block the chosen account from connecting or disconnecting Wi-Fi"
+    note_undo "Wi-Fi: delete $WIFI_POLKIT_RULE. polkit reads that directory on its own."
+    note_undo "Wi-Fi radio: delete $WIFI_UDEV_RULE, then run: udevadm control --reload && udevadm trigger --sysname-match=rfkill. Log in again if /dev/rfkill still grants the account."
+    note_undo "Wi-Fi iwd: delete $WIFI_IWD_POLICY, then run: systemctl reload dbus"
+    note_undo "Wi-Fi groups: gpasswd -a ACCOUNT rfkill, and gpasswd -a ACCOUNT netdev, if this step removed either membership."
+    return 0
+  fi
+  if [[ -z $CHILD_USER ]]; then
+    log "No child account was selected. Wi-Fi was not changed."
+    return 0
+  fi
+  if ! valid_user_name "$CHILD_USER" || [[ $CHILD_USER == root ]]; then
+    die "refusing to write a Wi-Fi rule for this account name"
+  fi
+
+  if nm_active; then
+    log "NetworkManager is active."
+  else
+    log "NetworkManager is not active. Omarchy uses it for Wi-Fi. The rule is still written for this account."
+  fi
+  if unit_active iwd.service; then
+    log "iwd is active. It is not stopped, so a link it holds stays up. This account is denied its bus name."
+  else
+    log "iwd is not active. Omarchy disables iwd.service. iwctl has no running daemon to command. The bus rule still covers a later start."
+  fi
+  wifi_sudo_note
+  wifi_warn_control_sockets
+  wifi_warn_later_rfkill_rules
+
+  local polkit_text udev_text iwd_text
+  local need_polkit=0 need_udev=0 need_iwd=0 need_rfkill=0 need_netdev=0
+  polkit_text=$(wifi_polkit_text "$CHILD_USER")
+  udev_text=$(wifi_udev_text)
+  iwd_text=$(wifi_iwd_text "$CHILD_USER")
+  file_has_text "$WIFI_POLKIT_RULE" "$polkit_text" || need_polkit=1
+  file_has_text "$WIFI_UDEV_RULE" "$udev_text" || need_udev=1
+  file_has_text "$WIFI_IWD_POLICY" "$iwd_text" || need_iwd=1
+  if user_in_group "$CHILD_USER" rfkill; then
+    need_rfkill=1
+    log "$CHILD_USER is in the rfkill group."
+  fi
+  if user_in_group "$CHILD_USER" netdev; then
+    need_netdev=1
+    log "$CHILD_USER is in the netdev group. iwd allows that group. The bus rule denies the account by name anyway."
+  fi
+
+  if [[ $need_polkit -eq 0 && $need_udev -eq 0 && $need_iwd -eq 0 && $need_rfkill -eq 0 && $need_netdev -eq 0 ]]; then
+    log "Wi-Fi connect and disconnect are already limited to root for $CHILD_USER."
+    return 0
+  fi
+
+  [[ $need_polkit -eq 1 ]] && log "Would write $WIFI_POLKIT_RULE"
+  [[ $need_udev -eq 1 ]] && log "Would write $WIFI_UDEV_RULE and reload udev for rfkill."
+  [[ $need_iwd -eq 1 ]] && log "Would write $WIFI_IWD_POLICY and reload dbus configuration."
+  [[ $need_rfkill -eq 1 ]] && log "Would remove $CHILD_USER from the rfkill group."
+  [[ $need_netdev -eq 1 ]] && log "Would remove $CHILD_USER from the netdev group."
+
+  if [[ $DRY_RUN -eq 1 ]]; then
+    changed "block $CHILD_USER from connecting or disconnecting Wi-Fi"
+    note_undo "Wi-Fi: delete $WIFI_POLKIT_RULE. polkit reads that directory on its own."
+    note_undo "Wi-Fi radio: delete $WIFI_UDEV_RULE, then run: udevadm control --reload && udevadm trigger --sysname-match=rfkill. Log in again if /dev/rfkill still grants the account."
+    note_undo "Wi-Fi iwd: delete $WIFI_IWD_POLICY, then run: systemctl reload dbus"
+    if [[ $need_rfkill -eq 1 ]]; then
+      note_undo "Wi-Fi: gpasswd -a $CHILD_USER rfkill"
+    fi
+    if [[ $need_netdev -eq 1 ]]; then
+      note_undo "Wi-Fi: gpasswd -a $CHILD_USER netdev"
+    fi
+    return 0
+  fi
+
+  if ! ask_yes_no "Block $CHILD_USER from connecting to or disconnecting Wi-Fi?"; then
+    log "Wi-Fi control left unchanged."
+    return 0
+  fi
+
+  if [[ $need_polkit -eq 1 ]]; then
+    if [[ -e $WIFI_POLKIT_RULE ]]; then
+      backup_file "$WIFI_POLKIT_RULE"
+      note_undo "Wi-Fi: restore $WIFI_POLKIT_RULE from $LAST_BACKUP"
+    else
+      note_undo "Wi-Fi: delete $WIFI_POLKIT_RULE. polkit reads that directory on its own."
+    fi
+    if ! printf '%s\n' "$polkit_text" | write_priv_file "$WIFI_POLKIT_RULE" 644; then
+      die "could not write $WIFI_POLKIT_RULE"
+    fi
+    changed "wrote $WIFI_POLKIT_RULE"
+  fi
+
+  if [[ $need_udev -eq 1 ]]; then
+    if [[ -e $WIFI_UDEV_RULE ]]; then
+      backup_file "$WIFI_UDEV_RULE"
+      note_undo "Wi-Fi radio: restore $WIFI_UDEV_RULE from $LAST_BACKUP, then run: udevadm control --reload && udevadm trigger --sysname-match=rfkill"
+    else
+      note_undo "Wi-Fi radio: delete $WIFI_UDEV_RULE, then run: udevadm control --reload && udevadm trigger --sysname-match=rfkill. Log in again if /dev/rfkill still grants the account."
+    fi
+    if ! printf '%s\n' "$udev_text" | write_priv_file "$WIFI_UDEV_RULE" 644; then
+      die "could not write $WIFI_UDEV_RULE"
+    fi
+    wifi_reload_udev
+    changed "wrote $WIFI_UDEV_RULE"
+  fi
+
+  if [[ $need_iwd -eq 1 ]]; then
+    if [[ -e $WIFI_IWD_POLICY ]]; then
+      backup_file "$WIFI_IWD_POLICY"
+      note_undo "Wi-Fi iwd: restore $WIFI_IWD_POLICY from $LAST_BACKUP, then run: systemctl reload dbus"
+    else
+      note_undo "Wi-Fi iwd: delete $WIFI_IWD_POLICY, then run: systemctl reload dbus"
+    fi
+    if ! printf '%s\n' "$iwd_text" | write_priv_file "$WIFI_IWD_POLICY" 644; then
+      die "could not write $WIFI_IWD_POLICY"
+    fi
+    wifi_reload_dbus
+    changed "wrote $WIFI_IWD_POLICY"
+  fi
+
+  if [[ $need_rfkill -eq 1 ]]; then
+    if ! have_cmd gpasswd; then
+      log "WARNING: gpasswd is not available, so $CHILD_USER stays in rfkill. The udev rule still makes /dev/rfkill root-only."
+    elif gpasswd -d "$CHILD_USER" rfkill; then
+      changed "removed $CHILD_USER from group rfkill"
+      note_undo "Wi-Fi: gpasswd -a $CHILD_USER rfkill"
+    else
+      log "WARNING: could not remove $CHILD_USER from rfkill. The udev rule still makes /dev/rfkill root-only."
+    fi
+  fi
+
+  if [[ $need_netdev -eq 1 ]]; then
+    if ! have_cmd gpasswd; then
+      log "WARNING: gpasswd is not available, so $CHILD_USER stays in netdev. The iwd bus rule still denies this account by name."
+    elif gpasswd -d "$CHILD_USER" netdev; then
+      changed "removed $CHILD_USER from group netdev"
+      note_undo "Wi-Fi: gpasswd -a $CHILD_USER netdev"
+    else
+      log "WARNING: could not remove $CHILD_USER from netdev. The iwd bus rule still denies this account by name."
+    fi
+  fi
+
+  log "Root can still connect and disconnect, with nmcli or omarchy network wifi run as root."
+  log "This step did not disconnect Wi-Fi or Ethernet."
 }
 
 step_hosts() {
@@ -3256,7 +3606,7 @@ parse_args() {
 
 require_root() {
   [[ $EUID -eq 0 ]] && return 0
-  printf '%s\n' "This script changes accounts, agent apps, /etc/hosts, DNS, and the firewall. It has to run as root." >&2
+  printf '%s\n' "This script changes accounts, agent apps, /etc/hosts, DNS, the firewall, and who can change Wi-Fi. It has to run as root." >&2
   if ! have_cmd sudo; then
     die "sudo is not available. Log in as root on a text console and run the script again."
   fi
@@ -3286,6 +3636,7 @@ main() {
   step_hosts
   step_dns
   step_firewall
+  step_wifi
   step_summary
 }
 
