@@ -9,7 +9,8 @@
 # This script never reads the password and never stores it.
 #
 # Out of scope, and not done here: BIOS settings, Secure Boot, a bootloader
-# password, and installing or removing software.
+# password, and installing software. Removing agent apps and agent plugins
+# is in scope. Other installed software is left as it is.
 #
 # Omarchy sources this follows:
 #   bin/omarchy-dns writes /etc/NetworkManager/conf.d/20-omarchy-dns.conf,
@@ -93,22 +94,26 @@ Steps:
   1. Set a root password with passwd (the password is not stored).
   2. Remove that account from sudo, after you have logged in as root
      on a text console. Refuses if that would remove the last admin path.
-  3. Install the StevenBlack hosts list at
+  3. Remove coding-agent CLIs, AI desktop apps, local model runtimes,
+     and agent plugins for that account. One no skips only this step.
+  4. Install the StevenBlack hosts list at
      https://raw.githubusercontent.com/StevenBlack/hosts/master/alternates/fakenews-gambling-porn-social/hosts
      Localhost and hostname lines in /etc/hosts are kept.
-  4. Set Cloudflare for Families as the DNS resolver, in the place this
+  5. Set Cloudflare for Families as the DNS resolver, in the place this
      machine actually gets DNS from.
-  5. UFW: default outgoing deny. Allow DHCP, DNS, HTTPS, and HTTP when
+  6. UFW: default outgoing deny. Allow DHCP, DNS, HTTPS, and HTTP when
      a pacman mirror uses it. Leave loopback. Keyserver, git, and SSH
      ports stay closed.
-  6. Wi-Fi: that account cannot connect, switch, or disconnect. An
+  7. Wi-Fi: that account cannot connect, switch, or disconnect. An
      existing connection stays up. Only root can connect or disconnect.
      Manual Ethernet changes from that account are blocked too, because
      NetworkManager uses one permission for both. A cable still connects.
 
-Does not change BIOS settings, Secure Boot, the bootloader, or installed
-packages. Post-install locks root. Do not run post-install again after
-this script has removed sudo: that locks root and leaves no admin path.
+Does not change BIOS settings, Secure Boot, or the bootloader, and does
+not install packages. The agent step removes agent packages that are
+already installed. It does not remove other software. Post-install locks
+root. Do not run post-install again after this script has removed sudo:
+that locks root and leaves no admin path.
 EOF
 }
 
@@ -2445,6 +2450,1109 @@ step_firewall() {
   log "Outgoing policy is deny except DHCP, DNS, and the package-update ports. omarchy update and pacman can download. A browser can use those same ports."
 }
 
+# --- agent apps and plugins --------------------------------------------------
+# What a child laptop loses, checked against omacom/omarchy branch quattro and
+# https://omarchy.org/manual/ai/ :
+#   Coding-agent CLIs. Only pi-coding-agent is in install/omarchy-base.packages.
+#   The other names are the packages in bin/omarchy-install-ai-cli.
+#   Desktop apps from Install > AI > Desktop, including Herdr Desktop, which is
+#   the installer tree under ~/.local/share/herdr-app rather than a package.
+#   omarchy-local-ai (base) and any ollama* package.
+#   The bar widget omarchy.agents, this repo's patched copy local.agents, and
+#   the service omarchy.local-models. First-party plugins stay in the package.
+#   A bar widget is turned off by taking it out of bar.layout. A first-party
+#   service is turned off by listing it in disabledPlugins.
+# herdr itself is the persistent terminal (config/herdr/config.toml mirrors
+# tmux; omarchy-launch-terminal-herdr is what Super+Ctrl+Return runs). The
+# desktop depends on that command, so the herdr package stays. Herdr Desktop
+# does not.
+# omarchy update's package step is pacman -Syu (bin/omarchy-update-system-pkgs).
+# That upgrades installed packages. It does not put a removed package back.
+# Two one-shot migrations still install these if they have not been recorded:
+#   migrations/1795318856.sh installs pi-coding-agent
+#   migrations/1793563475.sh installs omarchy-local-ai
+# Omarchy has no hold that stops an explicit omarchy-pkg-add, so this script
+# does not write IgnorePkg. Run it again if a pending migration brings one back.
+# migrations/1786273938.sh installs herdr. That package is not removed here.
+# omarchy-pkg-drop is pacman -Rns --noconfirm of packages that are installed.
+# It does not prompt, does not read $HOME, and does not use the network.
+# The omarchy-remove-ai-* scripts are not called: they prompt, they use $HOME
+# (which is root's home here), and several of them keep sign-ins.
+
+# Optional CLIs from bin/omarchy-install-ai-cli, plus Pi from the base install.
+AGENT_CLI_PACKAGES=(
+  pi-coding-agent
+  claude-code
+  openai-codex
+  grok-cli
+  opencode
+  github-copilot-cli
+  crush-bin
+  cursor-cli
+  antigravity-cli
+  muse-code
+  oh-my-pi
+  openrouter-ori
+  kimi-code
+  qwen-code
+  deepseek-dsh
+  minimax-code
+  freebuff
+  kilocode-cli
+  devin-cli
+  amp-cli
+)
+
+# Install > AI > Desktop. Herdr Desktop has no package.
+AGENT_DESKTOP_PACKAGES=(
+  amp-desktop-bin
+  antigravity
+  openai-codex-desktop
+  claude-desktop
+  grok-bot
+  hermes-desktop
+  lmstudio-bin
+  openclaw
+  opencode-desktop
+  perplexity
+  t3code-bin
+  t3code-nightly-bin
+)
+
+AGENT_MODEL_PACKAGES=(
+  omarchy-local-ai
+  ollama
+  ollama-cuda
+  ollama-rocm
+  ollama-vulkan
+)
+
+# Command names a user copy in ~/.local/bin would answer to. herdr is not here.
+AGENT_LOCAL_BINS=(
+  pi claude codex grok opencode copilot crush cursor-agent agy amp
+  muse omp ori kimi qwen dsh mcode freebuff kilo devin
+  hermes hermes-agent hermes-acp openclaw
+  herdr-app herdr-core
+  omarchy-agents-nostarters
+)
+
+# Homes that belong to one removed app. Relative to the child's home.
+# ~/.config/herdr is the terminal's config and is not in this list.
+AGENT_REL_PATHS=(
+  .claude
+  .claude.json
+  .codex
+  .grok
+  .grokbot
+  .pi
+  .omp
+  .copilot
+  .qwen
+  .cursor
+  .kimi-code
+  .hermes
+  .openclaw
+  .openclaw.update-captures
+  .ollama
+  .lmstudio
+  .lmstudio-home-pointer
+  .agents
+  .t3
+  .config/Claude
+  .cache/Claude
+  .cache/claude-cli-nodejs
+  .cache/codex-runtimes
+  .cache/Codex
+  .config/Codex
+  .config/opencode
+  .local/share/opencode
+  .config/amp
+  .local/share/amp
+  .cache/amp
+  .config/amp-desktop
+  .cache/amp-desktop-updater
+  .gemini/antigravity
+  .gemini/antigravity-cli
+  .gemini/config
+  .config/Antigravity
+  .cache/antigravity-updater
+  .config/devin
+  .config/kilo
+  '.config/Grok Bot'
+  .config/Hermes
+  '.config/LM Studio'
+  .config/LM-Studio
+  .local/share/herdr-app
+  .config/herdr-app
+  .local/share/t3code
+  .cache/t3code-updater
+  .config/t3code
+  .config/t3code-v2
+  .config/t3code-flags.conf
+  .cache/Perplexity
+  .cache/perplexity-rpc-server
+  .local/share/perplexity-rpc-server
+  .config/Perplexity
+  .local/state/perplexity
+  .config/perplexity-flags.conf
+  .config/omarchy/defaults/agent
+  .config/omarchy/agent-local
+  .local/state/omarchy/agent-local
+  .local/share/omarchy/agent-local
+  .local/state/omarchy/agents
+  .local/state/omarchy/openclaw-stopped
+)
+
+AGENT_BIND_MARK='# prepare-child-laptop.sh: Agent launcher keys do nothing for this account.'
+AGENT_BIND_A='o.rebind("SUPER + SHIFT + CTRL + A", "Agent", "true")'
+AGENT_BIND_X='o.rebind("SUPER + CTRL + X", "Agents", "true")'
+
+AGENT_PLAN=()
+CHILD_HOME=""
+CHILD_UID=""
+CHILD_GID=""
+
+agent_plan() {
+  AGENT_PLAN+=("$1")
+}
+
+agent_pkg_installed() {
+  have_cmd pacman || return 1
+  pacman -Qq "$1" >/dev/null 2>&1
+}
+
+agent_child_ids() {
+  CHILD_UID=""
+  CHILD_GID=""
+  have_cmd id || return 1
+  CHILD_UID=$(id -u "$CHILD_USER")
+  CHILD_GID=$(id -g "$CHILD_USER")
+}
+
+agent_home_ok() {
+  local home=$1
+  [[ -n $home && $home == /* && $home != / && -d $home ]]
+}
+
+agent_under_home() {
+  local path=$1 home=$2
+  [[ -n $path && -n $home && $home != / && $path == "$home"/* && $path != "$home" ]]
+}
+
+agent_run_as_child() {
+  local -a env_cmd=(env "HOME=$CHILD_HOME" "USER=$CHILD_USER" "LOGNAME=$CHILD_USER")
+  if [[ -n $CHILD_UID && -d /run/user/$CHILD_UID ]]; then
+    env_cmd+=("XDG_RUNTIME_DIR=/run/user/$CHILD_UID")
+  fi
+  if have_cmd runuser; then
+    runuser -u "$CHILD_USER" -- "${env_cmd[@]}" "$@"
+    return
+  fi
+  if have_cmd su; then
+    local quoted
+    printf -v quoted '%q ' "$@"
+    # shellcheck disable=SC2086
+    su -s /bin/bash "$CHILD_USER" -c "$(printf '%q ' "${env_cmd[@]}")$quoted"
+    return
+  fi
+  log "Could not run a command as $CHILD_USER. runuser and su are both missing."
+  return 1
+}
+
+agent_chown() {
+  local path=$1
+  [[ -n $CHILD_UID && -n $CHILD_GID ]] || return 0
+  [[ -e $path || -L $path ]] || return 0
+  chown "$CHILD_UID:$CHILD_GID" -- "$path"
+}
+
+agent_desktop_stub() {
+  cat <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Agent
+NoDisplay=true
+Hidden=true
+EOF
+}
+
+agent_shell_default() {
+  local candidate
+  for candidate in \
+    /usr/share/omarchy/config/omarchy/shell.json \
+    "${OMARCHY_PATH:-/usr/share/omarchy}/config/omarchy/shell.json"
+  do
+    if [[ -f $candidate ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Prints plugin directory names, one per line, that are AI or agent plugins.
+# Matrix Screens, Pulse, and Omarchy Plugin Manager are never printed.
+agent_ai_plugin_ids() {
+  local plugins=$1
+  [[ -d $plugins ]] || return 0
+  have_cmd python3 || return 0
+  python3 - "$plugins" <<'PY'
+import json
+import os
+import sys
+
+root = sys.argv[1]
+keep = {
+    "io.github.whiskeytangofussell.matrixscreens",
+    "io.github.sanchokusika.pulse",
+    "kel.plugin-manager",
+}
+first_party = {"local.agents", "omarchy.agents", "omarchy.local-models"}
+keywords = (
+    "agent",
+    "claude",
+    "codex",
+    "copilot",
+    "ollama",
+    "grok",
+    "opencode",
+    "openclaw",
+    "hermes",
+    "antigravity",
+    "perplexity",
+    "lmstudio",
+    "lm-studio",
+    "local-model",
+    "openai",
+    "deepseek",
+    "chatgpt",
+    "kilocode",
+    "minimax",
+    "freebuff",
+    "openrouter",
+    "qwen",
+    "kimi",
+    "devin",
+    "cursor-agent",
+    "cursor-cli",
+)
+
+
+def interesting(plugin_id, manifest):
+    if plugin_id in keep:
+        return False
+    if plugin_id in first_party:
+        return True
+    cloned = ""
+    omarchy = manifest.get("omarchy")
+    if isinstance(omarchy, dict):
+        cloned = omarchy.get("clonedFrom") or ""
+    if cloned in first_party:
+        return True
+    bar = manifest.get("barWidget")
+    category = ""
+    if isinstance(bar, dict) and isinstance(bar.get("category"), str):
+        category = bar["category"]
+    if category.lower() == "ai":
+        return True
+    name = manifest.get("name") if isinstance(manifest.get("name"), str) else ""
+    haystack = (plugin_id + " " + name).lower()
+    return any(word in haystack for word in keywords)
+
+
+try:
+    names = sorted(os.listdir(root))
+except OSError as exc:
+    print(f"could not read plugins: {exc}", file=sys.stderr)
+    raise SystemExit(0)
+
+for name in names:
+    if name.startswith(".") or name in {".", ".."} or "/" in name or ".." in name.split("."):
+        continue
+    path = os.path.join(root, name)
+    if not (os.path.isdir(path) or os.path.islink(path)):
+        continue
+    if name == "local.agents":
+        print(name)
+        continue
+    manifest_path = os.path.join(path, "manifest.json")
+    if not os.path.isfile(manifest_path):
+        continue
+    try:
+        with open(manifest_path, encoding="utf-8") as fh:
+            manifest = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        print(f"skipping unreadable manifest: {manifest_path}", file=sys.stderr)
+        continue
+    plugin_id = manifest.get("id") if isinstance(manifest.get("id"), str) else name
+    if plugin_id in keep or name in keep:
+        continue
+    if interesting(plugin_id, manifest) or interesting(name, manifest):
+        print(name)
+PY
+}
+
+# Prints "change" lines. With apply, writes the file when something changes.
+# Extra arguments are user plugin ids to take off the bar.
+agent_edit_shell_json() {
+  local mode=$1 file=$2
+  shift 2
+  have_cmd python3 || return 2
+  python3 - "$mode" "$file" "$@" <<'PY'
+import json
+import os
+import sys
+
+mode, path = sys.argv[1], sys.argv[2]
+extra = [item for item in sys.argv[3:] if item]
+bar_ids = {"omarchy.agents", "local.agents", *extra}
+disable_id = "omarchy.local-models"
+
+with open(path, encoding="utf-8") as fh:
+    try:
+        data = json.load(fh)
+    except json.JSONDecodeError as exc:
+        print(f"shell.json is not JSON ({exc})", file=sys.stderr)
+        raise SystemExit(2)
+
+if not isinstance(data, dict):
+    print("shell.json is not an object", file=sys.stderr)
+    raise SystemExit(2)
+
+changes = []
+bar = data.get("bar")
+layout = bar.get("layout") if isinstance(bar, dict) else None
+if isinstance(layout, dict):
+    for section, entries in list(layout.items()):
+        if not isinstance(entries, list):
+            continue
+        kept = []
+        for entry in entries:
+            entry_id = entry.get("id") if isinstance(entry, dict) else None
+            if entry_id in bar_ids:
+                changes.append(f"remove {entry_id} from bar.layout.{section}")
+                continue
+            kept.append(entry)
+        layout[section] = kept
+
+dock = data.get("dock")
+if isinstance(dock, dict) and isinstance(dock.get("pinned"), list):
+    pinned = []
+    for item in dock["pinned"]:
+        if item == "omarchy-agent":
+            changes.append("remove omarchy-agent from dock.pinned")
+            continue
+        pinned.append(item)
+    dock["pinned"] = pinned
+
+plugins = data.get("plugins")
+if isinstance(plugins, list):
+    kept = []
+    for entry in plugins:
+        entry_id = entry.get("id") if isinstance(entry, dict) else entry
+        if entry_id in bar_ids:
+            changes.append(f"remove {entry_id} from plugins")
+            continue
+        kept.append(entry)
+    data["plugins"] = kept
+
+disabled = data.get("disabledPlugins")
+if "disabledPlugins" in data and not isinstance(disabled, list):
+    print("disabledPlugins is not a list, so omarchy.local-models was not added", file=sys.stderr)
+elif isinstance(disabled, list):
+    if disable_id not in disabled:
+        disabled.append(disable_id)
+        changes.append(f"add {disable_id} to disabledPlugins")
+else:
+    data["disabledPlugins"] = [disable_id]
+    changes.append(f"add {disable_id} to disabledPlugins")
+
+for line in changes:
+    print(line)
+
+if mode == "apply" and changes:
+    tmp = path + ".omarchy-child-new"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+        fh.write("\n")
+    os.replace(tmp, path)
+PY
+}
+
+# Prints "changed" or "unchanged". Exit 2 when the file cannot be edited safely.
+agent_mise_claude() {
+  local mode=$1 file=$2
+  have_cmd python3 || return 2
+  python3 - "$mode" "$file" <<'PY'
+import os
+import sys
+
+mode, path = sys.argv[1], sys.argv[2]
+tool = "claude"
+
+def has_claude(body):
+    return f'"{tool}"' in body or f"'{tool}'" in body
+
+if not os.path.exists(path):
+    print("create disable_tools")
+    if mode == "apply":
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write('[settings]\ndisable_tools = ["claude"]\n')
+    raise SystemExit(0)
+
+with open(path, encoding="utf-8") as fh:
+    text = fh.read()
+
+if "settings" in text and "disable_tools" not in text:
+    for line in text.splitlines():
+        stripped = line.split("#", 1)[0].strip()
+        if stripped.startswith("settings") and "=" in stripped and "{" in stripped:
+            print("inline settings table", file=sys.stderr)
+            raise SystemExit(2)
+
+lines = text.splitlines()
+section = ""
+settings_at = None
+tools_at = None
+for index, line in enumerate(lines):
+    stripped = line.strip()
+    if stripped.startswith("[") and stripped.endswith("]") and "=" not in stripped:
+        section = stripped.strip("[]").strip().lower()
+        if section == "settings" and settings_at is None:
+            settings_at = index
+        continue
+    if section == "settings" and stripped.startswith("disable_tools") and "=" in stripped:
+        tools_at = index
+        break
+
+if tools_at is not None and has_claude(lines[tools_at]):
+    print("unchanged")
+    raise SystemExit(0)
+
+if tools_at is not None:
+    body = lines[tools_at]
+    left, right = body.split("=", 1)
+    bracket = right.find("[")
+    close = right.rfind("]")
+    if bracket < 0 or close < bracket:
+        print("disable_tools is not a one-line array", file=sys.stderr)
+        raise SystemExit(2)
+    inside = right[bracket + 1:close].strip()
+    if inside:
+        inserted = right[:close] + ', "claude"' + right[close:]
+    else:
+        inserted = right[: bracket + 1] + '"claude"' + right[close:]
+    lines[tools_at] = left + "=" + inserted
+    print("add claude to disable_tools")
+elif settings_at is not None:
+    lines.insert(settings_at + 1, 'disable_tools = ["claude"]')
+    print("add disable_tools under settings")
+else:
+    if lines and lines[-1] != "":
+        lines.append("")
+    lines.extend(["[settings]", 'disable_tools = ["claude"]'])
+    print("append disable_tools")
+
+if mode == "apply":
+    out = "\n".join(lines)
+    if text.endswith("\n") or out:
+        if not out.endswith("\n"):
+            out += "\n"
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(out)
+PY
+}
+
+agent_account_homes() {
+  local home=$1
+  [[ -d $home/.local/state/omarchy/agents/accounts ]] || return 0
+  have_cmd python3 || return 0
+  python3 - "$home" <<'PY'
+import json
+import os
+import sys
+
+home = os.path.realpath(sys.argv[1])
+root = os.path.join(home, ".local/state/omarchy/agents/accounts")
+deny = {
+    home,
+    os.path.join(home, ".config"),
+    os.path.join(home, ".local"),
+    os.path.join(home, ".ssh"),
+    os.path.join(home, ".gnupg"),
+    os.path.join(home, "Documents"),
+    os.path.join(home, "Desktop"),
+    os.path.join(home, "Downloads"),
+    os.path.join(home, "Work"),
+    os.path.join(home, "Games"),
+}
+
+def walk(node):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "home" and isinstance(value, str) and value.startswith("/"):
+                yield value
+            else:
+                yield from walk(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from walk(value)
+
+seen = set()
+try:
+    names = os.listdir(root)
+except OSError:
+    raise SystemExit(0)
+for name in names:
+    path = os.path.join(root, name)
+    if not os.path.isfile(path) or not name.endswith(".json"):
+        continue
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        continue
+    for raw in walk(data):
+        try:
+            target = os.path.realpath(raw)
+        except OSError:
+            continue
+        if target in seen or target in deny:
+            continue
+        if not (target == home or target.startswith(home + os.sep)):
+            continue
+        if target == home or home.startswith(target + os.sep):
+            continue
+        seen.add(target)
+        print(target)
+PY
+}
+
+agent_lmstudio_target() {
+  local home=$1 pointer target lower
+  pointer=$home/.lmstudio-home-pointer
+  [[ -f $pointer && ! -L $pointer ]] || return 0
+  IFS= read -r target <"$pointer" || true
+  target=${target%$'\r'}
+  [[ $target == /* && -d $target && ! -L $target ]] || return 0
+  [[ $target != / && $target != "$home" ]] || return 0
+  [[ $home == "$target"/* ]] && return 0
+  case $target in
+    /bin | /boot | /dev | /etc | /home | /lib | /lib64 | /opt | /proc | /root | /run | /sbin | /sys | /tmp | /usr | /var)
+      return 0
+      ;;
+  esac
+  lower=${target,,}
+  [[ $lower == *lmstudio* || $lower == *lm-studio* || $lower == *"lm studio"* ]] || return 0
+  printf '%s\n' "$target"
+}
+
+agent_bindings_missing() {
+  local file=$1
+  [[ -f $file ]] || return 0
+  grep -qxF -- "$AGENT_BIND_A" "$file" && grep -qxF -- "$AGENT_BIND_X" "$file" && return 1
+  return 0
+}
+
+agent_stub_text() {
+  agent_desktop_stub
+}
+
+agent_launcher_needs_work() {
+  local home=$1 base dest system stub current
+  local -a names=()
+  shopt -s nullglob
+  names=(/usr/share/applications/omarchy-agent.desktop /usr/share/applications/omarchy-agent-*.desktop)
+  if [[ -d $home/.local/share/applications ]]; then
+    names+=("$home"/.local/share/applications/omarchy-agent.desktop "$home"/.local/share/applications/omarchy-agent-*.desktop "$home"/.local/share/applications/omarchy-models-*.desktop)
+  fi
+  shopt -u nullglob
+  stub=$(agent_stub_text)
+  for dest in "${names[@]}"; do
+    base=$(basename -- "$dest")
+    system=/usr/share/applications/$base
+    dest=$home/.local/share/applications/$base
+    if [[ -f $system ]]; then
+      if [[ ! -f $dest ]] || ! cmp -s <(printf '%s\n' "$stub") "$dest"; then
+        return 0
+      fi
+    elif [[ -e $dest || -L $dest ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+agent_collect() {
+  local home=$1 pkg rel path plugins id bin_name file base
+  local -a ids=()
+  AGENT_PLAN=()
+  for pkg in "${AGENT_CLI_PACKAGES[@]}" "${AGENT_DESKTOP_PACKAGES[@]}" "${AGENT_MODEL_PACKAGES[@]}"; do
+    if agent_pkg_installed "$pkg"; then
+      agent_plan "package $pkg"
+    fi
+  done
+  if [[ -z $home ]]; then
+    return 0
+  fi
+  for rel in "${AGENT_REL_PATHS[@]}"; do
+    path=$home/$rel
+    if [[ -e $path || -L $path ]]; then
+      agent_plan "file $path"
+    fi
+  done
+  while IFS= read -r path; do
+    [[ -n $path ]] || continue
+    agent_plan "account home $path"
+  done < <(agent_account_homes "$home" || true)
+  path=$(agent_lmstudio_target "$home" || true)
+  if [[ -n $path ]]; then
+    agent_plan "LM Studio models $path"
+  fi
+  if [[ -d /var/lib/ollama && ! -L /var/lib/ollama ]]; then
+    agent_plan "ollama models /var/lib/ollama"
+  fi
+  for bin_name in "${AGENT_LOCAL_BINS[@]}"; do
+    path=$home/.local/bin/$bin_name
+    if [[ -e $path || -L $path ]]; then
+      agent_plan "command $path"
+    fi
+  done
+  path=$home/.local/bin/t3
+  if [[ -L $path ]]; then
+    case $(readlink -- "$path" || true) in
+      "$home/.t3/bin/t3" | /usr/bin/t3 | /usr/bin/t3-nightly)
+        agent_plan "command $path"
+        ;;
+    esac
+  fi
+  for bin_name in node npm npx; do
+    path=$home/.local/bin/$bin_name
+    if [[ -L $path && $(readlink -- "$path" || true) == "$home/.hermes"/* ]]; then
+      agent_plan "command $path"
+    fi
+  done
+  plugins=$home/.config/omarchy/plugins
+  if [[ -d $plugins ]]; then
+    while IFS= read -r id; do
+      [[ -n $id ]] || continue
+      ids+=("$id")
+      agent_plan "plugin $plugins/$id"
+    done < <(agent_ai_plugin_ids "$plugins" || true)
+  fi
+  if [[ -f $home/.config/omarchy/shell.json ]]; then
+    if agent_edit_shell_json check "$home/.config/omarchy/shell.json" "${ids[@]}" | grep -q .; then
+      agent_plan "shell config $home/.config/omarchy/shell.json"
+    fi
+  elif agent_shell_default >/dev/null; then
+    agent_plan "shell config $home/.config/omarchy/shell.json (copied from the packaged default, then edited)"
+  fi
+  if agent_bindings_missing "$home/.config/hypr/bindings.lua"; then
+    agent_plan "keybindings $home/.config/hypr/bindings.lua"
+  fi
+  if agent_launcher_needs_work "$home"; then
+    agent_plan "Agent launcher desktop entries for $CHILD_USER"
+  fi
+  file=$home/.config/mise/config.toml
+  if [[ ! -f $file ]] || ! grep -q 'disable_tools' "$file" || ! grep -q '"claude"' "$file"; then
+    agent_plan "mise disable_tools claude in $file"
+  fi
+  if have_cmd mise; then
+    local tool listing
+    for tool in claude pi codex crush copilot opencode grok ori cursor-agent muse oh-my-pi antigravity-cli; do
+      listing=$(agent_run_as_child mise ls "$tool" 2>/dev/null || true)
+      if [[ -n ${listing//[[:space:]]/} ]]; then
+        agent_plan "mise tool $tool"
+      fi
+    done
+  fi
+  shopt -s nullglob
+  local -a units=()
+  units=("$home"/.config/systemd/user/hermes-gateway*.service "$home"/.config/systemd/user/openclaw-gateway.service "$home"/.config/systemd/user/openclaw-node.service "$home"/.config/systemd/user/omarchy-hermes-theme.service "$home"/.config/containers/systemd/omarchy-agent-local-model-*.container "$home"/.config/containers/systemd/omarchy-agent-local.network)
+  shopt -u nullglob
+  for file in "${units[@]}"; do
+    [[ -e $file || -L $file ]] || continue
+    agent_plan "unit $file"
+  done
+}
+
+agent_remove_path() {
+  local path=$1 home=$2
+  agent_under_home "$path" "$home" || return 1
+  [[ -e $path || -L $path ]] || return 0
+  rm -rf -- "$path"
+}
+
+agent_hide_launchers() {
+  local home=$1 base dest system stub wrote=0
+  local -a names=()
+  local apps=$home/.local/share/applications
+  shopt -s nullglob
+  names=(/usr/share/applications/omarchy-agent.desktop /usr/share/applications/omarchy-agent-*.desktop)
+  if [[ -d $apps ]]; then
+    names+=("$apps"/omarchy-agent.desktop "$apps"/omarchy-agent-*.desktop "$apps"/omarchy-models-*.desktop)
+  fi
+  shopt -u nullglob
+  stub=$(agent_stub_text)
+  if [[ ${#names[@]} -gt 0 ]]; then
+    install -d -o "$CHILD_UID" -g "$CHILD_GID" -m 755 -- "$apps"
+  fi
+  for dest in "${names[@]}"; do
+    base=$(basename -- "$dest")
+    [[ $base == omarchy-agent.desktop || $base == omarchy-agent-*.desktop || $base == omarchy-models-*.desktop ]] || continue
+    system=/usr/share/applications/$base
+    dest=$apps/$base
+    if [[ -f $system ]]; then
+      if [[ -f $dest ]] && cmp -s <(printf '%s\n' "$stub") "$dest"; then
+        continue
+      fi
+      printf '%s\n' "$stub" >"$dest"
+      chmod 644 -- "$dest"
+      agent_chown "$dest"
+      wrote=1
+      changed "hid launcher $base for $CHILD_USER"
+    elif [[ -e $dest || -L $dest ]]; then
+      rm -f -- "$dest"
+      wrote=1
+      changed "removed launcher $dest"
+    fi
+  done
+  if [[ -d $apps ]]; then
+    local file
+    shopt -s nullglob
+    for file in "$apps"/*.desktop; do
+      [[ -f $file ]] || continue
+      if grep -q 'omarchy-launch-terminal-herdr' "$file"; then
+        continue
+      fi
+      if grep -Eq 'herdr-app|herdr-core' "$file"; then
+        rm -f -- "$file"
+        wrote=1
+        changed "removed Herdr Desktop launcher $file"
+      fi
+    done
+    shopt -u nullglob
+  fi
+  local icon
+  shopt -s nullglob
+  for icon in "$home"/.local/share/icons/hicolor/scalable/apps/omarchy-models-*.svg; do
+    if [[ -L $icon && $(readlink -- "$icon" || true) == *"/current/icons/"* ]]; then
+      continue
+    fi
+    rm -f -- "$icon"
+    wrote=1
+    changed "removed model icon $icon"
+  done
+  shopt -u nullglob
+  if [[ $wrote -eq 1 ]] && have_cmd update-desktop-database; then
+    agent_run_as_child update-desktop-database "$apps" >/dev/null 2>&1 || true
+  fi
+}
+
+agent_write_bindings() {
+  local file=$1 dir
+  dir=$(dirname -- "$file")
+  if [[ -f $file ]] && ! agent_bindings_missing "$file"; then
+    return 0
+  fi
+  install -d -o "$CHILD_UID" -g "$CHILD_GID" -m 755 -- "$dir"
+  if [[ -f $file ]]; then
+    backup_file "$file"
+    note_undo "Agent keys: restore $file from $LAST_BACKUP"
+    if ! grep -qxF -- "$AGENT_BIND_MARK" "$file"; then
+      printf '\n%s\n' "$AGENT_BIND_MARK" >>"$file"
+    fi
+    if ! grep -qxF -- "$AGENT_BIND_A" "$file"; then
+      printf '%s\n' "$AGENT_BIND_A" >>"$file"
+    fi
+    if ! grep -qxF -- "$AGENT_BIND_X" "$file"; then
+      printf '%s\n' "$AGENT_BIND_X" >>"$file"
+    fi
+  else
+    printf '%s\n' "$AGENT_BIND_MARK" "$AGENT_BIND_A" "$AGENT_BIND_X" >"$file"
+    note_undo "Agent keys: delete $file if it should go back to Omarchy's packaged bindings only."
+  fi
+  chmod 644 -- "$file"
+  agent_chown "$file"
+  changed "pointed Agent hotkeys at true in $file"
+}
+
+agent_apply_shell() {
+  local home=$1 file default
+  shift
+  local -a ids=("$@")
+  file=$home/.config/omarchy/shell.json
+  if [[ ! -f $file ]]; then
+    default=$(agent_shell_default || true)
+    if [[ -z $default ]]; then
+      log "No $file and no packaged shell.json. The bar and the dock were not edited."
+      return 0
+    fi
+    install -d -o "$CHILD_UID" -g "$CHILD_GID" -m 755 -- "$(dirname -- "$file")"
+    cp -a -- "$default" "$file"
+    agent_chown "$file"
+    note_undo "Shell: delete $file to use the packaged bar and dock again. It was copied from $default."
+    log "Copied $default to $file so the agent entries can be removed without replacing the rest of the bar."
+  fi
+  local report
+  if ! report=$(agent_edit_shell_json check "$file" "${ids[@]}"); then
+    log "shell.json was not edited."
+    return 0
+  fi
+  [[ -n $report ]] || return 0
+  backup_file "$file"
+  note_undo "Shell: restore $file from $LAST_BACKUP"
+  if ! agent_edit_shell_json apply "$file" "${ids[@]}" >/dev/null; then
+    log "WARNING: shell.json could not be updated. The backup is $LAST_BACKUP."
+    return 0
+  fi
+  agent_chown "$file"
+  changed "updated $file (agents bar, local models, Agent dock pin)"
+}
+
+agent_drop_packages() {
+  local -a present=()
+  local pkg
+  for pkg in "$@"; do
+    if agent_pkg_installed "$pkg"; then
+      present+=("$pkg")
+    fi
+  done
+  if [[ ${#present[@]} -eq 0 ]]; then
+    return 0
+  fi
+  if have_cmd omarchy-pkg-drop; then
+    if omarchy-pkg-drop "${present[@]}"; then
+      for pkg in "${present[@]}"; do
+        if agent_pkg_installed "$pkg"; then
+          log "WARNING: $pkg is still installed after omarchy-pkg-drop."
+        else
+          changed "removed package $pkg"
+        fi
+      done
+      note_undo "Packages: pacman -S --needed ${present[*]}"
+      return 0
+    fi
+    log "omarchy-pkg-drop could not remove every package. Trying each installed package on its own."
+  fi
+  if ! have_cmd pacman; then
+    log "pacman is not available. Packages were not removed."
+    return 0
+  fi
+  local -a removed=()
+  for pkg in "${present[@]}"; do
+    agent_pkg_installed "$pkg" || continue
+    if pacman -Rns --noconfirm -- "$pkg"; then
+      if agent_pkg_installed "$pkg"; then
+        log "WARNING: $pkg is still installed after pacman -Rns."
+      else
+        changed "removed package $pkg"
+        removed+=("$pkg")
+      fi
+    else
+      log "WARNING: pacman could not remove $pkg. It was left installed."
+    fi
+  done
+  if [[ ${#removed[@]} -gt 0 ]]; then
+    note_undo "Packages: pacman -S --needed ${removed[*]}"
+  fi
+}
+
+agent_stop_user_apps() {
+  local name
+  have_cmd pkill || return 0
+  [[ -n $CHILD_UID ]] || return 0
+  for name in amp-desktop claude-desktop ChatGPT antigravity grok-bot ollama claude pi codex opencode hermes openclaw; do
+    pkill -u "$CHILD_UID" -x "$name" >/dev/null 2>&1 || true
+  done
+}
+
+agent_apply() {
+  local home=$CHILD_HOME
+  local rel path id tool listing file report
+  local -a plugin_ids=()
+  if [[ -n $home && -d $home/.config/omarchy/plugins ]]; then
+    while IFS= read -r id; do
+      [[ -n $id ]] && plugin_ids+=("$id")
+    done < <(agent_ai_plugin_ids "$home/.config/omarchy/plugins" || true)
+  fi
+  agent_stop_user_apps
+  if have_cmd systemctl && systemctl cat ollama.service >/dev/null 2>&1; then
+    systemctl disable --now ollama.service >/dev/null 2>&1 || log "WARNING: ollama.service did not stop. Package removal still runs."
+  fi
+  if [[ -n $home ]]; then
+    agent_run_as_child systemctl --user disable --now hermes-gateway.service openclaw-gateway.service openclaw-node.service omarchy-hermes-theme.service >/dev/null 2>&1 || true
+  fi
+  agent_drop_packages "${AGENT_CLI_PACKAGES[@]}" "${AGENT_DESKTOP_PACKAGES[@]}" "${AGENT_MODEL_PACKAGES[@]}"
+  if [[ -z $home ]]; then
+    return 0
+  fi
+  while IFS= read -r path; do
+    [[ -n $path ]] || continue
+    if agent_remove_path "$path" "$home"; then
+      changed "removed $path"
+    else
+      log "WARNING: refused to remove $path because it is not under $home."
+    fi
+  done < <(agent_account_homes "$home" || true)
+  path=$(agent_lmstudio_target "$home" || true)
+  if [[ -n $path ]]; then
+    rm -rf -- "$path"
+    changed "removed LM Studio models $path"
+  fi
+  for rel in "${AGENT_REL_PATHS[@]}"; do
+    path=$home/$rel
+    [[ -e $path || -L $path ]] || continue
+    if agent_remove_path "$path" "$home"; then
+      changed "removed $path"
+    fi
+  done
+  if [[ -d /var/lib/ollama && ! -L /var/lib/ollama ]]; then
+    rm -rf -- /var/lib/ollama
+    changed "removed /var/lib/ollama"
+  fi
+  local bin_name
+  for bin_name in "${AGENT_LOCAL_BINS[@]}"; do
+    path=$home/.local/bin/$bin_name
+    [[ -e $path || -L $path ]] || continue
+    rm -f -- "$path"
+    changed "removed $path"
+  done
+  path=$home/.local/bin/t3
+  if [[ -L $path ]]; then
+    case $(readlink -- "$path" || true) in
+      "$home/.t3/bin/t3" | /usr/bin/t3 | /usr/bin/t3-nightly)
+        rm -f -- "$path"
+        changed "removed $path"
+        ;;
+    esac
+  fi
+  for bin_name in node npm npx; do
+    path=$home/.local/bin/$bin_name
+    if [[ -L $path && $(readlink -- "$path" || true) == "$home/.hermes"/* ]]; then
+      rm -f -- "$path"
+      changed "removed $path"
+    fi
+  done
+  shopt -s nullglob
+  local -a units=()
+  units=(
+    "$home"/.config/systemd/user/hermes-gateway*.service
+    "$home"/.config/systemd/user/hermes-gateway*.service.bak
+    "$home"/.config/systemd/user/openclaw-gateway.service
+    "$home"/.config/systemd/user/openclaw-node.service
+    "$home"/.config/systemd/user/omarchy-hermes-theme.service
+    "$home"/.config/containers/systemd/omarchy-agent-local-model-*.container
+    "$home"/.config/containers/systemd/omarchy-agent-local.network
+  )
+  shopt -u nullglob
+  for file in "${units[@]}"; do
+    [[ -e $file || -L $file ]] || continue
+    rm -f -- "$file"
+    changed "removed $file"
+  done
+  for id in "${plugin_ids[@]}"; do
+    [[ $id =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || continue
+    [[ $id == *..* ]] && continue
+    path=$home/.config/omarchy/plugins/$id
+    if agent_remove_path "$path" "$home"; then
+      changed "removed plugin $path"
+    fi
+  done
+  agent_apply_shell "$home" "${plugin_ids[@]}"
+  agent_write_bindings "$home/.config/hypr/bindings.lua"
+  agent_hide_launchers "$home"
+  file=$home/.config/mise/config.toml
+  if report=$(agent_mise_claude check "$file"); then
+    if [[ $report != unchanged ]]; then
+      if [[ -f $file ]]; then
+        backup_file "$file"
+        note_undo "Mise: restore $file from $LAST_BACKUP"
+      else
+        note_undo "Mise: delete $file if claude should be allowed to install again. Or remove claude from disable_tools."
+      fi
+      if agent_mise_claude apply "$file" >/dev/null; then
+        agent_chown "$file"
+        [[ -d $home/.config/mise ]] && agent_chown "$home/.config/mise"
+        changed "disabled the claude mise tool in $file"
+      else
+        log "WARNING: $file was not changed. disable_tools could not be edited safely."
+      fi
+    fi
+  else
+    log "WARNING: $file was left unchanged. Its [settings] table is not a form this script edits."
+  fi
+  if have_cmd mise; then
+    for tool in claude pi codex crush copilot opencode grok ori cursor-agent muse oh-my-pi antigravity-cli; do
+      listing=$(agent_run_as_child mise ls "$tool" 2>/dev/null || true)
+      [[ -n ${listing//[[:space:]]/} ]] || continue
+      agent_run_as_child pkill -x "$tool" >/dev/null 2>&1 || true
+      if agent_run_as_child mise uninstall --all "$tool"; then
+        changed "uninstalled mise tool $tool"
+      else
+        log "WARNING: mise uninstall --all $tool failed."
+      fi
+    done
+    agent_run_as_child mise reshim >/dev/null 2>&1 || true
+  fi
+  note_undo "Agent files that were deleted, including sign-ins and history, were not copied. They cannot be restored from this script."
+}
+
+step_agents() {
+  step "Agent apps and plugins"
+  log "This removes coding agents, AI desktop apps, local model runtimes, and agent plugins."
+  log "Packages are removed for the whole machine, with pacman -Rns and no download. omarchy-pkg-drop is that command when it is on PATH."
+  log "Files, plugins, and the mise claude disable are changed only in the child account's home. Root's home is not used."
+  log "Left in place: the herdr package and the herdr command. That is the persistent terminal Omarchy opens, not Herdr Desktop. ~/.config/herdr stays."
+  log "Also left in place: Matrix Screens, Pulse, Omarchy Plugin Manager, any other plugin, Podman itself, and everything under /usr/share/omarchy."
+  log "omarchy update's pacman -Syu does not reinstall a package that was removed. A migration that has not run yet can still install pi-coding-agent or omarchy-local-ai. Omarchy has no hold that stops that install. Run this script again if one of them comes back."
+  if [[ -z $CHILD_USER ]]; then
+    log "No child account is selected, so this dry run cannot see that account's files."
+  else
+    CHILD_HOME=$(getent passwd "$CHILD_USER" 2>/dev/null | awk -F: 'NR == 1 { print $6; exit }')
+    if [[ -z $CHILD_HOME && -r /etc/passwd ]]; then
+      CHILD_HOME=$(awk -F: -v u="$CHILD_USER" '$1 == u { print $6; exit }' /etc/passwd)
+    fi
+    if ! agent_home_ok "$CHILD_HOME"; then
+      log "$CHILD_USER has no usable home directory (${CHILD_HOME:-unknown}). Files in a home were not changed."
+      CHILD_HOME=""
+    else
+      agent_child_ids || true
+      log "Child home: $CHILD_HOME"
+    fi
+  fi
+  if ! have_cmd pacman; then
+    log "pacman is not on PATH, so installed packages cannot be listed or removed."
+  fi
+  agent_collect "${CHILD_HOME:-}"
+  if [[ ${#AGENT_PLAN[@]} -eq 0 ]]; then
+    log "Agent apps, agent files, and agent plugins are already absent."
+    if [[ $DRY_RUN -eq 1 && -z $CHILD_USER ]]; then
+      log "A real run checks the account you pick and removes anything from the list above that is there."
+      changed "remove agent apps and plugins from the chosen account"
+      note_undo "Agents: pacman -S --needed restores a removed package. Restore shell.json, hypr bindings, and the mise config from the .bak copies. Delete Hidden desktop files in the child's applications directory to show Agent again. Deleted sign-ins and history are not kept."
+    fi
+    return 0
+  fi
+  log "This would remove:"
+  local item
+  for item in "${AGENT_PLAN[@]}"; do
+    log "  $item"
+  done
+  if [[ $DRY_RUN -eq 1 ]]; then
+    changed "remove agent apps and plugins"
+    note_undo "Agents: pacman -S --needed restores a removed package. Restore shell.json, hypr bindings, and the mise config from the .bak copies. Delete Hidden desktop files in the child's applications directory to show Agent again. Deleted sign-ins and history are not kept."
+    return 0
+  fi
+  if ! ask_yes_no "Remove these agent apps and plugins now?"; then
+    log "Agent apps and plugins were left in place."
+    return 0
+  fi
+  agent_apply
+  note_undo "Agents: a later omarchy update does not put these packages back. A still-pending migration can install pi-coding-agent or omarchy-local-ai. Run this script again if that happens."
+}
+
 step_summary() {
   local item
   step "Summary"
@@ -2470,7 +3578,8 @@ step_summary() {
   fi
   log ""
   log "Post-install locks root. Do not run it again after this script has removed sudo."
-  log "This script does not change BIOS settings, Secure Boot, the bootloader, or which packages are installed."
+  log "This script does not change BIOS settings, Secure Boot, or the bootloader, and it does not install packages."
+  log "The agent step removes agent packages that are already installed. Other software is left installed."
   if [[ $DRY_RUN -eq 1 ]]; then
     log "Dry run: no system file was changed."
   else
@@ -2497,7 +3606,7 @@ parse_args() {
 
 require_root() {
   [[ $EUID -eq 0 ]] && return 0
-  printf '%s\n' "This script changes accounts, /etc/hosts, DNS, the firewall, and who can change Wi-Fi. It has to run as root." >&2
+  printf '%s\n' "This script changes accounts, agent apps, /etc/hosts, DNS, the firewall, and who can change Wi-Fi. It has to run as root." >&2
   if ! have_cmd sudo; then
     die "sudo is not available. Log in as root on a text console and run the script again."
   fi
@@ -2518,14 +3627,16 @@ main() {
   log "==> prepare-child-laptop $(date -Is 2>/dev/null || date) dry_run=$DRY_RUN"
   log "The firewall leaves HTTPS open so omarchy update and pacman can download. Other outgoing ports stay closed."
   log "BIOS settings, Secure Boot, bootloader passwords, and package installs are out of scope."
+  log "Agent apps and agent plugins are removed. The herdr terminal and other software stay."
 
   step_pick_user
   step_root_password
   step_sudo
-  step_wifi
+  step_agents
   step_hosts
   step_dns
   step_firewall
+  step_wifi
   step_summary
 }
 
